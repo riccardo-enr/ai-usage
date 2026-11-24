@@ -751,6 +751,12 @@ static void populate_overview(app_ui_t *ui, const worker_ctx_t *ctx) {
       }
       gtk_box_append(GTK_BOX(card), make_quota_row(qw, now, qw->is_token_window));
     }
+    for (int q = 0; claude && q < pu->n_quotas; ++q) {
+      const ai_quota_window_t *qw = &pu->quotas[q];
+      if (qw != claude_windows[0] && qw != claude_windows[1]) {
+        gtk_box_append(GTK_BOX(card), make_quota_row(qw, now, qw->is_token_window));
+      }
+    }
     if (n_windows == 0) {
       GtkWidget *empty = card_label("No quota data available", "metric-sub");
       gtk_box_append(GTK_BOX(card), empty);

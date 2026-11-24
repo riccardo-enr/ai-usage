@@ -464,7 +464,7 @@ static sqlite3 *open_sqlite_ro(const char *path) {
   return NULL;
 }
 
-static void claude_live_quota(ai_provider_usage_t *pu) {
+static void claude_live_quota(ai_provider_usage_t *pu, ai_quota_window_t *scoped, int *n_scoped) {
   struct sockaddr_un addr;
   memset(&addr, 0, sizeof(addr));
   addr.sun_family = AF_UNIX;
@@ -533,6 +533,34 @@ static void claude_live_quota(ai_provider_usage_t *pu) {
                   }
                 }
                 if (pu->n_quotas > 0) {
+                  /* Per-model weekly limits (e.g. Fable): usage.scoped = [{label, pct, reset}]. */
+                  jspan_t arr = {NULL, NULL};
+                  const char *p = jobj_find(usage, "scoped", &arr) ? skip_ws(arr.p, arr.end) : arr.end;
+                  if (p < arr.end && *p == '[') ++p;
+                  while (p < arr.end && *n_scoped < 2) {
+                    p = skip_ws(p, arr.end);
+                    if (p >= arr.end || *p == ']') break;
+                    if (*p == ',') {
+                      ++p;
+                      continue;
+                    }
+                    const char *ve = skip_value(p, arr.end);
+                    if (ve <= p) break;
+                    jspan_t item = {p, ve};
+                    char name[16];
+                    ai_quota_window_t *q = &scoped[*n_scoped];
+                    memset(q, 0, sizeof(*q));
+                    if (jobj_get_str(item, "label", name, sizeof(name)) &&
+                        jobj_get_double(item, "pct", &q->used_pct)) {
+                      snprintf(q->label, sizeof(q->label), "7d %.12s", name);
+                      q->window_seconds = 7 * 86400;
+                      q->has_reset = jobj_get_double(item, "reset", &q->reset_epoch);
+                      q->has_updated = has_upd;
+                      q->updated_epoch = upd;
+                      ++*n_scoped;
+                    }
+                    p = ve;
+                  }
                   char mix[64] = "";
                   if (!jobj_get_str(root, "quota_source", pu->quota_note, sizeof(pu->quota_note))) {
                     if (jobj_get_str(usage, "model_mix", mix, sizeof(mix)) && *mix) {
@@ -556,10 +584,7 @@ static void claude_live_quota(ai_provider_usage_t *pu) {
   }
 }
 
-static void claude_quota(ai_provider_usage_t *pu, const char *base_dir) {
-  claude_live_quota(pu);
-  if (pu->n_quotas == 2) return;
-
+static void claude_history_quota(ai_provider_usage_t *pu, const char *base_dir) {
   int live_count = pu->n_quotas;
   bool need_5h = live_count == 0 || strcmp(pu->quotas[0].label, "7d") == 0;
   bool need_7d = live_count == 0 || strcmp(pu->quotas[0].label, "5h") == 0;
@@ -605,6 +630,14 @@ static void claude_quota(ai_provider_usage_t *pu, const char *base_dir) {
   } else if (pu->n_quotas == 0) {
     snprintf(pu->quota_note, sizeof(pu->quota_note), "unavailable");
   }
+}
+
+static void claude_quota(ai_provider_usage_t *pu, const char *base_dir) {
+  ai_quota_window_t scoped[2];
+  int n_scoped = 0;
+  claude_live_quota(pu, scoped, &n_scoped);
+  if (pu->n_quotas < 2) claude_history_quota(pu, base_dir);
+  for (int i = 0; i < n_scoped; ++i) pu->quotas[pu->n_quotas++] = scoped[i];
 }
 
 static void collect_claude(ai_provider_usage_t *pu, const char *base_dir, double cutoff_epoch) {
