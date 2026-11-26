@@ -1012,7 +1012,7 @@ static void populate_daily(app_ui_t *ui, const ai_usage_report_t *rep) {
 
   for (int i = 0; i < n_drows && n_rows < 64; ++i) {
     const ai_token_stats_t *st = &drows[i].stats;
-    snprintf(buf[n_rows][0], 64, "%s", drows[i].day);
+    snprintf(buf[n_rows][0], 64, "%.15s", drows[i].day);
     snprintf(buf[n_rows][1], 64, "%s", drows[i].provider);
     snprintf(buf[n_rows][2], 64, "%lld", (long long)st->turns);
     ai_fmt_tokens(st->input_tokens, buf[n_rows][3], 64);
