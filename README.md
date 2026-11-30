@@ -101,14 +101,12 @@ the terminal is restored before waiting for any running collection to finish.
 
 ## Quota readings
 
-- Claude quota comes from the local Claude Code Monitor socket. With an updated
-  monitor that supports the quota-only snapshot, the dashboard can read Claude
-  Code's status-line quota even if the monitor's CLI poll fails. The updated
-  monitor also polls quota independently through its installed OAuth API reader,
-  avoiding the local conversation scan. It polls every two minutes, and the API
-  reader caches responses for three minutes. Older monitors
-  still work through the regular snapshot. Saved readings from
-  `~/.claude/usage-history.jsonl` are used when a live window is unavailable.
+- Claude quota (5h, 7d and per-model weekly limits such as Fable) comes from
+  Anthropic's OAuth usage endpoint, using the token in
+  `~/.claude/.credentials.json`. The reply is cached for 60 s in
+  `~/.cache/ai-usage/claude-usage.json`, shared by the CLI, TUI and GTK app.
+  Saved readings from `~/.claude/usage-history.jsonl` are used when the API is
+  unavailable.
 - Codex quota comes from local session logs and refreshes when Codex records a
   new quota snapshot.
 

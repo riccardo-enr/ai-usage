@@ -113,6 +113,34 @@ int main(void) {
   ai_usage_free_string(json);
   ai_usage_report_free(&rep);
 
+  /* Claude usage API: a fresh cached reply is parsed without touching the network. */
+  char adir[256], cache[256];
+  snprintf(adir, sizeof(adir), "%.200s/api", root);
+  snprintf(cache, sizeof(cache), "%.200s/cache", root);
+  snprintf(cmd, sizeof(cmd), "mkdir -p '%.200s' '%.200s/ai-usage'", adir, cache);
+  CHECK(system(cmd) == 0);
+  CHECK(setenv("XDG_CACHE_HOME", cache, 1) == 0);
+  snprintf(pbuf, sizeof(pbuf), "%s/.credentials.json", adir);
+  CHECK(write_text(pbuf, "{\"claudeAiOauth\":{\"accessToken\":\"test\"}}") == 0);
+  snprintf(pbuf, sizeof(pbuf), "%s/ai-usage/claude-usage.json", cache);
+  CHECK(
+      write_text(
+          pbuf,
+          "{\"five_hour\":{\"utilization\":17.0,\"resets_at\":\"2026-11-30T12:00:00+00:00\"},"
+          "\"seven_day\":{\"utilization\":16.0,\"resets_at\":null},\"limits\":["
+          "{\"kind\":\"weekly_scoped\",\"percent\":5,\"resets_at\":\"2026-12-04T11:00:00.030905+00:00\","
+          "\"scope\":{\"model\":{\"id\":null,\"display_name\":\"Fable\"}}},"
+          "{\"kind\":\"other\",\"percent\":9}]}"
+      ) == 0
+  );
+  ai_usage_collect(&rep, 0, AI_PROVIDER_CLAUDE, now_override, adir, xdir);
+  CHECK(rep.providers[0].n_quotas == 3);
+  CHECK(rep.providers[0].quotas[0].used_pct == 17.0 && rep.providers[0].quotas[0].has_reset);
+  CHECK(rep.providers[0].quotas[1].used_pct == 16.0 && !rep.providers[0].quotas[1].has_reset);
+  CHECK(!strcmp(rep.providers[0].quotas[2].label, "7d Fable") && rep.providers[0].quotas[2].used_pct == 5.0);
+  CHECK(rep.providers[0].quotas[2].has_reset);
+  ai_usage_report_free(&rep);
+
   snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
   CHECK(system(cmd) == 0);
   printf("All C unit tests passed.\n");

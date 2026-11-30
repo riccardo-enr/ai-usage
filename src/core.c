@@ -2,6 +2,7 @@
 #include "ai_usage/core.h"
 
 #include <ctype.h>
+#include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,10 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -464,124 +463,150 @@ static sqlite3 *open_sqlite_ro(const char *path) {
   return NULL;
 }
 
-static void claude_live_quota(ai_provider_usage_t *pu, ai_quota_window_t *scoped, int *n_scoped) {
-  struct sockaddr_un addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  const char *xdg = getenv("XDG_RUNTIME_DIR");
-  if (xdg && *xdg) {
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%.80s/claude-monitor.sock", xdg);
-  } else {
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "/run/user/%u/claude-monitor.sock", (unsigned)getuid());
+/* Anthropic's OAuth usage endpoint (what Claude Code's /usage shows). The raw reply is cached on disk so the
+ * CLI, TUI and GTK share one request per CLAUDE_USAGE_TTL seconds. */
+#define CLAUDE_USAGE_URL "https://api.anthropic.com/api/oauth/usage"
+#define CLAUDE_USAGE_TTL 60
+
+static char *slurp(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  strbuf_t sb;
+  sb_init(&sb, 4096);
+  char chunk[4096];
+  size_t n;
+  while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) sb_append(&sb, chunk, n);
+  fclose(f);
+  return sb.buf;
+}
+
+static size_t curl_sink(char *p, size_t size, size_t n, void *ud) {
+  sb_append(ud, p, size * n);
+  return size * n;
+}
+
+static bool claude_api_fetch(const char *token, strbuf_t *body) {
+  CURL *c = curl_easy_init();
+  if (!c) return false;
+  char auth[600];
+  snprintf(auth, sizeof(auth), "Authorization: Bearer %s", token);
+  struct curl_slist *h = curl_slist_append(NULL, auth);
+  h = curl_slist_append(h, "anthropic-beta: oauth-2025-04-20");
+  curl_easy_setopt(c, CURLOPT_URL, CLAUDE_USAGE_URL);
+  curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
+  curl_easy_setopt(c, CURLOPT_USERAGENT, "ai-usage");
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, 10L);
+  curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_sink);
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, body);
+  long code = 0;
+  bool ok = curl_easy_perform(c) == CURLE_OK &&
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK && code == 200 && body->buf &&
+            body->len > 0;
+  curl_slist_free_all(h);
+  curl_easy_cleanup(c);
+  return ok;
+}
+
+static bool claude_api_window(jspan_t obj, const char *pct_key, ai_quota_window_t *q, double updated) {
+  char iso[64];
+  if (!jobj_get_double(obj, pct_key, &q->used_pct)) return false;
+  q->has_reset = jobj_get_str(obj, "resets_at", iso, sizeof(iso)) && parse_iso_ts(iso, &q->reset_epoch);
+  q->has_updated = true;
+  q->updated_epoch = updated;
+  return true;
+}
+
+static void claude_api_quota(ai_provider_usage_t *pu, const char *base_dir, ai_quota_window_t *scoped, int *n_scoped) {
+  char path[1024];
+  snprintf(path, sizeof(path), "%s/.credentials.json", base_dir);
+  char *cred = slurp(path);
+  if (!cred) return;
+  char token[512] = "";
+  jspan_t croot = {cred, cred + strlen(cred)}, oauth;
+  if (jobj_find(croot, "claudeAiOauth", &oauth)) jobj_get_str(oauth, "accessToken", token, sizeof(token));
+  free(cred);
+  if (!*token) return;
+
+  char dir[1024];
+  const char *xdg = getenv("XDG_CACHE_HOME");
+  const char *home = getenv("HOME");
+  if (xdg && *xdg) snprintf(dir, sizeof(dir), "%.1000s/ai-usage", xdg);
+  else snprintf(dir, sizeof(dir), "%.990s/.cache/ai-usage", home ? home : ".");
+  snprintf(path, sizeof(path), "%.1000s/claude-usage.json", dir);
+
+  /* ponytail: per-process retry gate, unsynchronised; a racing refresh just sends one extra request. */
+  static time_t last_try = 0;
+  struct stat st;
+  time_t now = time(NULL);
+  bool fresh = stat(path, &st) == 0 && now - st.st_mtime < CLAUDE_USAGE_TTL;
+  if (!fresh && now - last_try >= CLAUDE_USAGE_TTL) {
+    last_try = now;
+    strbuf_t body;
+    sb_init(&body, 4096);
+    if (claude_api_fetch(token, &body)) {
+      char tmp[1100];
+      snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+      mkdir(dir, 0700);
+      FILE *f = fopen(tmp, "wb");
+      if (f) {
+        bool ok = fwrite(body.buf, 1, body.len, f) == body.len;
+        if (fclose(f) == 0 && ok) rename(tmp, path);
+        else unlink(tmp);
+      }
+    }
+    free(body.buf);
   }
 
-  struct stat st;
-  if (stat(addr.sun_path, &st) == 0) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd >= 0) {
-      struct timeval tv = {.tv_sec = 0, .tv_usec = 250000};
-      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-      if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-        const char *req = "{\"query\":\"snapshot\",\"quota_only\":true}\n";
-        if (send(fd, req, strlen(req), 0) > 0) {
-          size_t cap = 65536;
-          char *buf = malloc(cap);
-          if (buf) {
-            size_t used = 0;
-            while (used + 1 < cap) {
-              ssize_t n = recv(fd, buf + used, cap - 1 - used, 0);
-              if (n <= 0) break;
-              used += (size_t)n;
-              buf[used] = '\0';
-              if (memchr(buf + used - (size_t)n, '\n', (size_t)n)) break;
-            }
-            if (used > 0) {
-              char *nl = strchr(buf, '\n');
-              if (nl) *nl = '\0';
-              jspan_t root = {buf, buf + strlen(buf)};
-              jspan_t usage;
-              if (jobj_find(root, "usage", &usage)) {
-                double upd = 0.0;
-                bool has_upd = jobj_get_double(root, "updated_at", &upd);
-                double pct5 = 0.0;
-                if (jobj_get_double(usage, "used_percentage", &pct5) ||
-                    jobj_get_double(usage, "five_hour_pct", &pct5)) {
-                  ai_quota_window_t *q = &pu->quotas[pu->n_quotas++];
-                  snprintf(q->label, sizeof(q->label), "5h");
-                  q->used_pct = pct5;
-                  q->window_seconds = 5 * 3600;
-                  q->has_reset = jobj_get_double(usage, "resets_at_epoch", &q->reset_epoch) ||
-                                 jobj_get_double(usage, "five_hour_reset", &q->reset_epoch);
-                  q->has_updated = has_upd;
-                  q->updated_epoch = upd;
-                  if (jobj_get_double(usage, "five_hour_updated_at", &q->updated_epoch)) {
-                    q->has_updated = true;
-                  }
-                }
-                double pct7 = 0.0;
-                if (jobj_get_double(usage, "seven_day_pct", &pct7)) {
-                  ai_quota_window_t *q = &pu->quotas[pu->n_quotas++];
-                  snprintf(q->label, sizeof(q->label), "7d");
-                  q->used_pct = pct7;
-                  q->window_seconds = 7 * 86400;
-                  q->has_reset = jobj_get_double(usage, "seven_day_reset", &q->reset_epoch);
-                  q->has_updated = has_upd;
-                  q->updated_epoch = upd;
-                  if (jobj_get_double(usage, "seven_day_updated_at", &q->updated_epoch)) {
-                    q->has_updated = true;
-                  }
-                }
-                if (pu->n_quotas > 0) {
-                  /* Per-model weekly limits (e.g. Fable): usage.scoped = [{label, pct, reset}]. */
-                  jspan_t arr = {NULL, NULL};
-                  const char *p = jobj_find(usage, "scoped", &arr) ? skip_ws(arr.p, arr.end) : arr.end;
-                  if (p < arr.end && *p == '[') ++p;
-                  while (p < arr.end && *n_scoped < 2) {
-                    p = skip_ws(p, arr.end);
-                    if (p >= arr.end || *p == ']') break;
-                    if (*p == ',') {
-                      ++p;
-                      continue;
-                    }
-                    const char *ve = skip_value(p, arr.end);
-                    if (ve <= p) break;
-                    jspan_t item = {p, ve};
-                    char name[16];
-                    ai_quota_window_t *q = &scoped[*n_scoped];
-                    memset(q, 0, sizeof(*q));
-                    if (jobj_get_str(item, "label", name, sizeof(name)) &&
-                        jobj_get_double(item, "pct", &q->used_pct)) {
-                      snprintf(q->label, sizeof(q->label), "7d %.12s", name);
-                      q->window_seconds = 7 * 86400;
-                      q->has_reset = jobj_get_double(item, "reset", &q->reset_epoch);
-                      q->has_updated = has_upd;
-                      q->updated_epoch = upd;
-                      ++*n_scoped;
-                    }
-                    p = ve;
-                  }
-                  char mix[64] = "";
-                  if (!jobj_get_str(root, "quota_source", pu->quota_note, sizeof(pu->quota_note))) {
-                    if (jobj_get_str(usage, "model_mix", mix, sizeof(mix)) && *mix) {
-                      snprintf(pu->quota_note, sizeof(pu->quota_note), "live daemon (%.42s)", mix);
-                    } else {
-                      snprintf(pu->quota_note, sizeof(pu->quota_note), "live daemon");
-                    }
-                  }
-                  free(buf);
-                  close(fd);
-                  return;
-                }
-              }
-            }
-            free(buf);
-          }
-        }
-      }
-      close(fd);
-    }
+  char *buf = slurp(path);
+  if (!buf || stat(path, &st) != 0) {
+    free(buf);
+    return;
   }
+  double updated = (double)st.st_mtime;
+  jspan_t root = {buf, buf + strlen(buf)}, w;
+  static const struct {
+    const char *key, *label;
+    int seconds;
+  } windows[] = {{"five_hour", "5h", 5 * 3600}, {"seven_day", "7d", 7 * 86400}};
+  for (int i = 0; i < 2; ++i) {
+    ai_quota_window_t *q = &pu->quotas[pu->n_quotas];
+    memset(q, 0, sizeof(*q));
+    if (!jobj_find(root, windows[i].key, &w) || !claude_api_window(w, "utilization", q, updated)) continue;
+    snprintf(q->label, sizeof(q->label), "%s", windows[i].label);
+    q->window_seconds = windows[i].seconds;
+    ++pu->n_quotas;
+  }
+
+  /* Per-model weekly limits (e.g. Fable): limits = [{kind: "weekly_scoped", percent, resets_at, scope.model}]. */
+  jspan_t arr = {NULL, NULL};
+  const char *p = jobj_find(root, "limits", &arr) ? skip_ws(arr.p, arr.end) : arr.end;
+  if (p < arr.end && *p == '[') ++p;
+  while (p < arr.end && *n_scoped < 2) {
+    p = skip_ws(p, arr.end);
+    if (p >= arr.end || *p == ']') break;
+    if (*p == ',') {
+      ++p;
+      continue;
+    }
+    const char *ve = skip_value(p, arr.end);
+    if (ve <= p) break;
+    jspan_t item = {p, ve}, scope, model;
+    char kind[32], name[16];
+    ai_quota_window_t *q = &scoped[*n_scoped];
+    memset(q, 0, sizeof(*q));
+    if (jobj_get_str(item, "kind", kind, sizeof(kind)) && !strcmp(kind, "weekly_scoped") &&
+        jobj_find(item, "scope", &scope) && jobj_find(scope, "model", &model) &&
+        jobj_get_str(model, "display_name", name, sizeof(name)) && *name &&
+        claude_api_window(item, "percent", q, updated)) {
+      snprintf(q->label, sizeof(q->label), "7d %.12s", name);
+      q->window_seconds = 7 * 86400;
+      ++*n_scoped;
+    }
+    p = ve;
+  }
+  if (pu->n_quotas > 0) snprintf(pu->quota_note, sizeof(pu->quota_note), "Claude usage API");
+  free(buf);
 }
 
 static void claude_history_quota(ai_provider_usage_t *pu, const char *base_dir) {
@@ -625,7 +650,7 @@ static void claude_history_quota(ai_provider_usage_t *pu, const char *base_dir) 
         pu->quota_note,
         sizeof(pu->quota_note),
         "%s",
-        live_count ? "live daemon + saved history" : "usage-history.jsonl"
+        live_count ? "usage API + saved history" : "usage-history.jsonl"
     );
   } else if (pu->n_quotas == 0) {
     snprintf(pu->quota_note, sizeof(pu->quota_note), "unavailable");
@@ -635,7 +660,7 @@ static void claude_history_quota(ai_provider_usage_t *pu, const char *base_dir) 
 static void claude_quota(ai_provider_usage_t *pu, const char *base_dir) {
   ai_quota_window_t scoped[2];
   int n_scoped = 0;
-  claude_live_quota(pu, scoped, &n_scoped);
+  claude_api_quota(pu, base_dir, scoped, &n_scoped);
   if (pu->n_quotas < 2) claude_history_quota(pu, base_dir);
   for (int i = 0; i < n_scoped; ++i) pu->quotas[pu->n_quotas++] = scoped[i];
 }
