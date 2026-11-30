@@ -78,6 +78,8 @@ static int apply(yaml_document_t *doc, const char *path, ai_config_t *out, char 
         int rc = 0;
         if (!strcmp(name, "claude")) rc = parse_provider(doc, pv, path, AI_PROVIDER_CLAUDE, out->claude_dir, out, err, cap);
         else if (!strcmp(name, "codex")) rc = parse_provider(doc, pv, path, AI_PROVIDER_CODEX, out->codex_dir, out, err, cap);
+        else if (!strcmp(name, "antigravity"))
+          rc = parse_provider(doc, pv, path, AI_PROVIDER_ANTIGRAVITY, out->antigravity_dir, out, err, cap);
         else warn(path, pk, "provider", name);
         if (rc) return rc;
       }
@@ -91,6 +93,7 @@ int ai_config_load(const char *path, ai_config_t *out, char *err, size_t errcap)
   out->days = 7;
   expand("~/.claude", out->claude_dir, sizeof(out->claude_dir));
   expand("~/.codex", out->codex_dir, sizeof(out->codex_dir));
+  expand("~/.gemini", out->antigravity_dir, sizeof(out->antigravity_dir));
   err[0] = 0;
 
   char def[1024];

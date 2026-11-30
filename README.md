@@ -1,6 +1,6 @@
 # AI Usage
 
-AI Usage is a Linux desktop dashboard, terminal dashboard, and CLI for Claude Code and Codex.
+AI Usage is a Linux desktop dashboard, terminal dashboard, and CLI for Claude Code, Codex, and Antigravity (Gemini).
 The GTK dashboard shows provider quota, reset times, projected
 usage at reset, and tokens recorded today. The Models, Daily, and Sessions tabs
 show the underlying usage breakdowns.
@@ -56,8 +56,14 @@ Optional file `$XDG_CONFIG_HOME/ai-usage/config.yaml` (fallback
 providers:
   claude: {enabled: true, dir: ~/.claude}
   codex:  {enabled: true, dir: ~/.codex}
+  antigravity: {enabled: true, dir: ~/.gemini}
 days: 7
 ```
+
+Antigravity quota comes from `agy -p /usage --output-format json` (cached for
+60 s in `~/.cache/ai-usage/agy-usage.json`); tokens and sessions come from the
+transcripts under `~/.gemini/antigravity{,-cli}/brain`. The GTK dashboard shows
+Claude and Codex only.
 
 Flags (`--provider`, `--days`, `--all`) override the file. A disabled provider
 is skipped unless named with `--provider`. Unknown keys warn on stderr. A

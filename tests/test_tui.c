@@ -30,12 +30,14 @@ static void cleanup(void) {
   if (terminal >= 0) close(terminal);
   if (!fixture[0]) return;
   char path[512];
-  const char *files[] = {"/.claude/projects/demo/session.jsonl", "/.claude/usage-history.jsonl"};
+  const char *files[] = {
+      "/.claude/projects/demo/session.jsonl", "/.claude/usage-history.jsonl", "/ai-usage/agy-usage.json"
+  };
   for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
     snprintf(path, sizeof(path), "%s%s", fixture, files[i]);
     unlink(path);
   }
-  const char *dirs[] = {"/.claude/projects/demo", "/.claude/projects", "/.claude", ""};
+  const char *dirs[] = {"/.claude/projects/demo", "/.claude/projects", "/.claude", "/ai-usage", ""};
   for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
     snprintf(path, sizeof(path), "%s%s", fixture, dirs[i]);
     rmdir(path);
@@ -124,7 +126,7 @@ int main(int argc, char **argv) {
   snprintf(fixture, sizeof(fixture), "/tmp/ai-usage-tui-test-XXXXXX");
   require(mkdtemp(fixture) != NULL, "create fixture");
   char path[512];
-  const char *dirs[] = {"/.claude", "/.claude/projects", "/.claude/projects/demo"};
+  const char *dirs[] = {"/.claude", "/.claude/projects", "/.claude/projects/demo", "/ai-usage"};
   for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
     snprintf(path, sizeof(path), "%s%s", fixture, dirs[i]);
     require(mkdir(path, 0700) == 0, "create fixture directory");
@@ -156,6 +158,16 @@ int main(int argc, char **argv) {
       (long long)now + 300000
   );
   require(fclose(file) == 0, "write quota fixture");
+  /* Fresh cached `agy -p /usage` reply, so the TUI never spawns agy. */
+  snprintf(path, sizeof(path), "%s/ai-usage/agy-usage.json", fixture);
+  file = fopen(path, "w");
+  require(file != NULL, "open agy fixture");
+  fputs(
+      "{\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":["
+      "{\"window\":\"5h\",\"remaining_fraction\":0.6,\"reset_time\":\"2099-01-01T00:00:00Z\"}]}]}}}",
+      file
+  );
+  require(fclose(file) == 0, "write agy fixture");
 
   launch(argv[1], NULL);
   expect("claude");
@@ -192,6 +204,12 @@ int main(int argc, char **argv) {
   expect("codex");
   key("2");
   expect("No usage");
+  key("p");
+  expect("antigravity");
+  key("1");
+  expect("5h Gemini");
+  expect("40.0%");
+  key("2");
   key("p");
   expect("tui-test-model");
   expect("150");

@@ -1161,7 +1161,7 @@ static gboolean apply_report_idle(gpointer data) {
 static gpointer worker_thread_fn(gpointer data) {
   worker_ctx_t *ctx = (worker_ctx_t *)data;
   gint64 t0 = g_get_monotonic_time();
-  ai_usage_collect(&ctx->report, ctx->days, ctx->mask, 0.0, cfg.claude_dir, cfg.codex_dir);
+  ai_usage_collect(&ctx->report, ctx->days, ctx->mask, 0.0, cfg.claude_dir, cfg.codex_dir, NULL);
   ctx->elapsed_ms = (double)(g_get_monotonic_time() - t0) / 1000.0;
   g_idle_add(apply_report_idle, ctx);
   return NULL;
@@ -1195,7 +1195,7 @@ static void on_provider_changed(GObject *dropdown, GParamSpec *pspec, gpointer u
   app_ui_t *ui = (app_ui_t *)user_data;
   guint idx = gtk_drop_down_get_selected(GTK_DROP_DOWN(dropdown));
   const int masks[3] = {
-      cfg.mask,
+      cfg.mask & ~AI_PROVIDER_ANTIGRAVITY,
       AI_PROVIDER_CLAUDE,
       AI_PROVIDER_CODEX,
   };
@@ -1254,7 +1254,8 @@ static void on_activate(AdwApplication *app, gpointer user_data) {
 
   app_ui_t *ui = g_new0(app_ui_t, 1);
   ui->selected_days = cfg.days;
-  ui->selected_mask = cfg.mask;
+  /* ponytail: GTK charts know only claude and codex; add antigravity there when the GUI needs it. */
+  ui->selected_mask = cfg.mask & ~AI_PROVIDER_ANTIGRAVITY;
 
   ui->win = ADW_APPLICATION_WINDOW(adw_application_window_new(GTK_APPLICATION(app)));
   gtk_window_set_title(GTK_WINDOW(ui->win), "AI Usage");

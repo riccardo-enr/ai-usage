@@ -5,7 +5,7 @@
 
 typedef struct {
   int mask;
-  char claude_dir[512], codex_dir[512];
+  char claude_dir[512], codex_dir[512], antigravity_dir[512];
   int days;
 } ai_config_t;
 

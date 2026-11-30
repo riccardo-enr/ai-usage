@@ -12,7 +12,8 @@ extern "C" {
 enum {
   AI_PROVIDER_CLAUDE = 1 << 0,
   AI_PROVIDER_CODEX = 1 << 1,
-  AI_PROVIDER_ALL = AI_PROVIDER_CLAUDE | AI_PROVIDER_CODEX
+  AI_PROVIDER_ANTIGRAVITY = 1 << 2,
+  AI_PROVIDER_ALL = AI_PROVIDER_CLAUDE | AI_PROVIDER_CODEX | AI_PROVIDER_ANTIGRAVITY
 };
 
 typedef struct {
@@ -75,7 +76,7 @@ typedef struct {
 typedef struct {
   double generated_at;
   int days;
-  ai_provider_usage_t providers[2];
+  ai_provider_usage_t providers[3];
   int n_providers;
 } ai_usage_report_t;
 
@@ -95,7 +96,8 @@ void ai_usage_collect(
     int provider_mask,
     double now_override,
     const char *claude_dir,
-    const char *codex_dir
+    const char *codex_dir,
+    const char *antigravity_dir
 );
 
 void ai_usage_report_free(ai_usage_report_t *r);
@@ -103,7 +105,12 @@ void ai_usage_report_free(ai_usage_report_t *r);
 char *ai_usage_report_to_json(const ai_usage_report_t *r);
 
 char *ai_usage_collect_json(
-    int days, int provider_mask, double now_override, const char *claude_dir, const char *codex_dir
+    int days,
+    int provider_mask,
+    double now_override,
+    const char *claude_dir,
+    const char *codex_dir,
+    const char *antigravity_dir
 );
 
 void ai_usage_free_string(char *s);

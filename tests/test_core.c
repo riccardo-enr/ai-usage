@@ -88,13 +88,53 @@ int main(void) {
       ) == 0
   );
 
+  /* Antigravity: one transcript plus a fresh cached `agy -p /usage` reply, so no agy process is spawned. */
+  char gdir[256], cache[256];
+  snprintf(gdir, sizeof(gdir), "%.200s/gemini", root);
+  snprintf(cache, sizeof(cache), "%.200s/cache", root);
+  snprintf(
+      cmd, sizeof(cmd), "mkdir -p '%.200s/antigravity-cli/brain/g-1/.system_generated/logs' '%.200s/ai-usage'", gdir, cache
+  );
+  CHECK(system(cmd) == 0);
+  CHECK(setenv("XDG_CACHE_HOME", cache, 1) == 0);
+  snprintf(pbuf, sizeof(pbuf), "%s/antigravity-cli/brain/g-1/.system_generated/logs/transcript.jsonl", gdir);
+  CHECK(
+      write_text(
+          pbuf,
+          "{\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n"
+          "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-08T10:00:00Z\",\"model\":\"gemini-4-neon\","
+          "\"input_tokens\":300,\"cache_read_tokens\":200,\"output_tokens\":50}\n"
+      ) == 0
+  );
+  snprintf(pbuf, sizeof(pbuf), "%s/ai-usage/agy-usage.json", cache);
+  CHECK(
+      write_text(
+          pbuf,
+          "{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":["
+          "{\"name\":\"Gemini Models\",\"buckets\":["
+          "{\"window\":\"weekly\",\"remaining_fraction\":0.75,\"reset_time\":\"2026-12-06T15:01:04Z\"},"
+          "{\"window\":\"5h\",\"remaining_fraction\":1,\"reset_time\":\"2026-11-30T10:32:56Z\"}]},"
+          "{\"name\":\"Claude and GPT models\",\"buckets\":["
+          "{\"window\":\"weekly\",\"remaining_fraction\":1,\"reset_time\":\"1970-01-01T00:00:00Z\"},"
+          "{\"window\":\"5h\",\"remaining_fraction\":0.5,\"reset_time\":\"1970-01-01T00:00:00Z\"}]}]}}}"
+      ) == 0
+  );
+
   char cdir[512], xdir[512];
   snprintf(cdir, sizeof(cdir), "%s/claude", root);
   snprintf(xdir, sizeof(xdir), "%s/codex", root);
 
   ai_usage_report_t rep;
-  ai_usage_collect(&rep, 0, AI_PROVIDER_ALL, now_override, cdir, xdir);
-  CHECK(rep.n_providers == 2);
+  ai_usage_collect(&rep, 0, AI_PROVIDER_ALL, now_override, cdir, xdir, gdir);
+  CHECK(rep.n_providers == 3);
+  const ai_provider_usage_t *agy = &rep.providers[2];
+  CHECK(!strcmp(agy->provider, "antigravity") && agy->n_quotas == 4);
+  CHECK(!strcmp(agy->quotas[0].label, "5h Gemini") && agy->quotas[0].used_pct == 0.0 && agy->quotas[0].has_reset);
+  CHECK(!strcmp(agy->quotas[1].label, "7d Gemini") && agy->quotas[1].used_pct == 25.0);
+  CHECK(!strcmp(agy->quotas[2].label, "5h Claude/GPT") && agy->quotas[2].used_pct == 50.0);
+  CHECK(!agy->quotas[2].has_reset && !strcmp(agy->quotas[3].label, "7d Claude/GPT"));
+  CHECK(ai_token_stats_total(&agy->totals) == 550 && agy->n_sessions == 1);
+  CHECK(agy->n_models == 1 && !strcmp(agy->by_model[0].key, "gemini-4-neon"));
   CHECK(rep.providers[0].n_quotas == 2);
   CHECK(rep.providers[0].quotas[0].used_pct == 13.0);
   CHECK(rep.providers[0].quotas[1].used_pct == 34.0);
@@ -114,12 +154,10 @@ int main(void) {
   ai_usage_report_free(&rep);
 
   /* Claude usage API: a fresh cached reply is parsed without touching the network. */
-  char adir[256], cache[256];
+  char adir[256];
   snprintf(adir, sizeof(adir), "%.200s/api", root);
-  snprintf(cache, sizeof(cache), "%.200s/cache", root);
-  snprintf(cmd, sizeof(cmd), "mkdir -p '%.200s' '%.200s/ai-usage'", adir, cache);
+  snprintf(cmd, sizeof(cmd), "mkdir -p '%.200s'", adir);
   CHECK(system(cmd) == 0);
-  CHECK(setenv("XDG_CACHE_HOME", cache, 1) == 0);
   snprintf(pbuf, sizeof(pbuf), "%s/.credentials.json", adir);
   CHECK(write_text(pbuf, "{\"claudeAiOauth\":{\"accessToken\":\"test\"}}") == 0);
   snprintf(pbuf, sizeof(pbuf), "%s/ai-usage/claude-usage.json", cache);
@@ -133,7 +171,7 @@ int main(void) {
           "{\"kind\":\"other\",\"percent\":9}]}"
       ) == 0
   );
-  ai_usage_collect(&rep, 0, AI_PROVIDER_CLAUDE, now_override, adir, xdir);
+  ai_usage_collect(&rep, 0, AI_PROVIDER_CLAUDE, now_override, adir, xdir, NULL);
   CHECK(rep.providers[0].n_quotas == 3);
   CHECK(rep.providers[0].quotas[0].used_pct == 17.0 && rep.providers[0].quotas[0].has_reset);
   CHECK(rep.providers[0].quotas[1].used_pct == 16.0 && !rep.providers[0].quotas[1].has_reset);

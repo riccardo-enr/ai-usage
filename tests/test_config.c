@@ -36,7 +36,7 @@ int main(void) {
   CHECK(c.mask == AI_PROVIDER_ALL && c.days == 30 && !strcmp(c.claude_dir, "/a") && !strcmp(c.codex_dir, "/b"));
 
   CHECK(load("providers:\n  codex:\n    enabled: false\n", &c, err, sizeof(err)) == 0);
-  CHECK(c.mask == AI_PROVIDER_CLAUDE);
+  CHECK(c.mask == (AI_PROVIDER_CLAUDE | AI_PROVIDER_ANTIGRAVITY));
 
   CHECK(load("providers:\n  claude: {dir: ~/x}\n", &c, err, sizeof(err)) == 0);
   CHECK(!strcmp(c.claude_dir, "/home/test/x"));

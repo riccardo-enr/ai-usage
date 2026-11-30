@@ -37,7 +37,7 @@ typedef struct {
 static volatile sig_atomic_t interrupted;
 static ai_config_t cfg;
 static int collect_mask;
-static const char *providers[] = {"all", "claude", "codex"};
+static const char *providers[] = {"all", "claude", "codex", "antigravity"};
 #define N_PROVIDERS ((int)(sizeof(providers) / sizeof(providers[0])))
 static const char *views[] = {"Overview", "Models", "Daily", "Sessions"};
 
@@ -57,7 +57,7 @@ static void *collect_worker(void *arg) {
     c->busy = true;
     pthread_mutex_unlock(&c->mutex);
     ai_usage_report_t result;
-    ai_usage_collect(&result, days, collect_mask, 0.0, cfg.claude_dir, cfg.codex_dir);
+    ai_usage_collect(&result, days, collect_mask, 0.0, cfg.claude_dir, cfg.codex_dir, cfg.antigravity_dir);
     pthread_mutex_lock(&c->mutex);
     if (c->ready) ai_usage_report_free(&c->result);
     c->result = result;
@@ -76,7 +76,7 @@ static void request_collect(collector_t *c, int days) {
   pthread_mutex_unlock(&c->mutex);
 }
 
-enum { MUTED = 1, CLAUDE, CODEX, WARNING = 5, DANGER, HEADING, TRACK, TAB };
+enum { MUTED = 1, CLAUDE, CODEX, ANTIGRAVITY, WARNING, DANGER, HEADING, TRACK, TAB };
 static bool unicode_ui, color_ui;
 static short saved_palette[10][3];
 static bool palette_changed[10];
@@ -138,7 +138,7 @@ static void restore_theme(void) {
 }
 
 static int provider_color(const char *name) {
-  return !strcmp(name, "claude") ? CLAUDE : CODEX;
+  return !strcmp(name, "claude") ? CLAUDE : !strcmp(name, "codex") ? CODEX : ANTIGRAVITY;
 }
 
 static void style(int color, int attributes) {
@@ -283,34 +283,28 @@ static void quota_card(
     cell(c, row + j, x + width - 1, 1, unicode_ui ? "│" : "|");
   }
   card_border(c, row + height - 1, x, width, false);
-  style(accent, A_NORMAL);
-  card_text(c, row + 1, x, width, "%s", p->provider);
   char tokens[32];
   ai_fmt_tokens(ai_token_stats_total(&p->totals), tokens, sizeof(tokens));
-  style(HEADING, A_BOLD);
-  card_text(c, row + 2, x, width, "%s tokens  /  %d sessions", tokens, p->sessions_count);
+  style(accent, A_BOLD);
+  card_text(c, row + 1, x, width, "%s  %s tokens / %d sessions", p->provider, tokens, p->sessions_count);
   bool local = p->n_quotas > 0 && p->quotas[0].is_token_window;
+  const char *dot = unicode_ui ? " · " : " - ";
+  int y = row + 2;
   style(MUTED, A_NORMAL);
-  card_text(
-      c,
-      row + 3,
-      x,
-      width,
-      "%s",
-      !p->n_quotas ? "No quota"
-      : local      ? "Local rolling usage"
-                   : "Quota / rate limits"
-  );
-  int y = row + 5;
   if (!p->n_quotas) {
     card_text(c, y++, x, width, "No quota reading");
     card_text(c, y, x, width, "%s", p->quota_note[0] ? p->quota_note : "unavailable");
   }
+  /* Two lines per quota: label, percent and bar; then reset, projection and source. */
   for (int i = 0; i < p->n_quotas; ++i) {
     const ai_quota_window_t *q = &p->quotas[i];
-    char reset[64] = "unknown", projection[64] = "unavailable";
+    char reset[64] = "unknown", projection[64] = "-";
     if (q->has_reset) ai_fmt_duration(q->reset_epoch - now, reset, sizeof(reset));
     bool token_window = local || q->is_token_window;
+    const char *source = token_window       ? "local logs"
+                         : q->from_history  ? "saved history"
+                         : p->quota_note[0] ? p->quota_note
+                                            : "provider reading";
     double projected = 0, elapsed = 0;
     bool expired = q->has_reset && q->reset_epoch <= now;
     bool has_projection =
@@ -323,52 +317,48 @@ static void quota_card(
       ai_fmt_tokens(q->window_tokens, tokens, sizeof(tokens));
       if (ai_quota_projected_tokens(&copy, now, &projected_tokens))
         ai_fmt_tokens(projected_tokens, projection, sizeof(projection));
-      style(accent, A_NORMAL);
+      style(HEADING, A_NORMAL);
       card_text(c, y++, x, width, "%s  %s tokens / %lld turns", q->label, tokens, (long long)q->window_turns);
       style(MUTED, A_NORMAL);
-      card_text(c, y++, x, width, "Projected tokens: %s", projection);
-    } else {
-      int severity = has_projection && projected > 100 ? DANGER : MUTED;
-      style(HEADING, A_NORMAL);
-      card_text(c, y++, x, width, "%s  %.1f%%%s", q->label, q->used_pct, expired ? " awaiting update" : "");
-      int bar_width = width - 6;
-      double fill = isfinite(q->used_pct) ? fmax(0, fmin(100, q->used_pct)) * bar_width / 100 : 0;
-      bool has_elapsed = ai_quota_elapsed_pct(q, now, &elapsed) && isfinite(elapsed);
-      int marker = has_elapsed ? (int)(fmax(0, fmin(100, elapsed)) * (bar_width - 1) / 100) : -1;
-      const char *blocks[] = {" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"};
-      for (int j = 0; j < bar_width; ++j) {
-        int fraction = (int)lround(fmax(0, fmin(1, fill - j)) * 8);
-        style(j == marker ? MUTED : fraction ? (q->used_pct >= 90 ? WARNING : accent) : TRACK, A_NORMAL);
-        cell(
-            c,
-            y,
-            x + 3 + j,
-            1,
-            j == marker  ? (unicode_ui ? "│" : "|")
-            : unicode_ui ? (fraction ? blocks[fraction] : "─")
-                         : (fraction ? "#" : ".")
-        );
-      }
-      ++y;
-      if (has_projection) snprintf(projection, sizeof(projection), "%.0f%%", projected);
-      style(severity, A_NORMAL);
-      card_text(c, y++, x, width, "Projected: %s", projection);
+      card_text(c, y++, x, width, "  reset %s%sproj %s%s%s", reset, dot, projection, dot, source);
+      continue;
     }
-    style(MUTED, A_NORMAL);
-    card_text(c, y++, x, width, "Reset: %s", reset);
+    style(HEADING, A_NORMAL);
+    card_text(c, y, x, width, "%-13s %5.1f%%", q->label, q->used_pct);
+    int bar_x = x + 23, bar_width = width - 25;
+    double fill = isfinite(q->used_pct) ? fmax(0, fmin(100, q->used_pct)) * bar_width / 100 : 0;
+    bool has_elapsed = ai_quota_elapsed_pct(q, now, &elapsed) && isfinite(elapsed);
+    int marker = has_elapsed ? (int)(fmax(0, fmin(100, elapsed)) * (bar_width - 1) / 100) : -1;
+    const char *blocks[] = {" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"};
+    for (int j = 0; j < bar_width; ++j) {
+      int fraction = (int)lround(fmax(0, fmin(1, fill - j)) * 8);
+      style(j == marker ? MUTED : fraction ? (q->used_pct >= 90 ? WARNING : accent) : TRACK, A_NORMAL);
+      cell(
+          c,
+          y,
+          bar_x + j,
+          1,
+          j == marker  ? (unicode_ui ? "│" : "|")
+          : unicode_ui ? (fraction ? blocks[fraction] : "─")
+                       : (fraction ? "#" : ".")
+      );
+    }
+    ++y;
+    if (has_projection) snprintf(projection, sizeof(projection), "%.0f%%", projected);
+    style(has_projection && projected > 100 ? DANGER : MUTED, A_NORMAL);
     card_text(
         c,
         y++,
         x,
         width,
-        "Source: %s",
-        token_window       ? "local logs"
-        : q->from_history  ? "saved history"
-        : p->quota_note[0] ? p->quota_note
-                           : "provider reading"
+        "  reset %s%sproj %s%s%s%s",
+        expired ? "awaiting update" : reset,
+        dot,
+        projection,
+        dot,
+        source,
+        q->from_history ? " (last recorded)" : ""
     );
-    if (q->from_history) card_text(c, y, x, width, "Last recorded reading");
-    ++y;
   }
   style(MUTED, A_NORMAL);
 }
@@ -400,9 +390,9 @@ static int render_body(canvas_t *c, const ai_usage_report_t *r, int view, int pr
     int width = (c->width - 4 - (columns - 1) * 2) / columns;
     for (int i = 0; i < count;) {
       int n = count - i < columns ? count - i : columns;
-      int card_height = 10;
+      int card_height = 5;
       for (int j = 0; j < n; ++j) {
-        int h = 7 + chosen[i + j]->n_quotas * 6;
+        int h = 3 + chosen[i + j]->n_quotas * 2;
         if (h > card_height) card_height = h;
       }
       for (int j = 0; j < n; ++j)
@@ -492,7 +482,7 @@ static bool number(const char *text, int minimum, int *out) {
 static void usage(FILE *out) {
   fprintf(
       out,
-      "Usage: ai-usage-tui [--days N | --all] [--provider all|claude|codex] [--config PATH]\n"
+      "Usage: ai-usage-tui [--days N | --all] [--provider all|claude|codex|antigravity] [--config PATH]\n"
       "                    [--refresh SECONDS] [--help]\n"
       "Defaults: 7 days, all providers, refresh every 60 seconds (0 disables).\n"
       "Keys: 1-4/Tab views, j/k/arrows scroll, PgUp/PgDn/Home/End,\n"
@@ -542,7 +532,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (days < 0) days = cfg.days;
-  collect_mask = cfg.mask | (provider == 1 ? AI_PROVIDER_CLAUDE : provider == 2 ? AI_PROVIDER_CODEX : 0);
+  const int provider_bits[] = {0, AI_PROVIDER_CLAUDE, AI_PROVIDER_CODEX, AI_PROVIDER_ANTIGRAVITY};
+  collect_mask = cfg.mask | provider_bits[provider];
   if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
     fprintf(
         stderr,

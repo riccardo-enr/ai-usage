@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -480,6 +481,26 @@ static char *slurp(const char *path) {
   return sb.buf;
 }
 
+/* $XDG_CACHE_HOME/ai-usage/<name> (fallback ~/.cache/ai-usage); dir is created on write. */
+static void cache_path(const char *name, char dir[1024], char path[1100]) {
+  const char *xdg = getenv("XDG_CACHE_HOME");
+  const char *home = getenv("HOME");
+  if (xdg && *xdg) snprintf(dir, 1024, "%.1000s/ai-usage", xdg);
+  else snprintf(dir, 1024, "%.990s/.cache/ai-usage", home ? home : ".");
+  snprintf(path, 1100, "%.1000s/%s", dir, name);
+}
+
+static void cache_write(const char *dir, const char *path, const strbuf_t *body) {
+  char tmp[1200];
+  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+  mkdir(dir, 0700);
+  FILE *f = fopen(tmp, "wb");
+  if (!f) return;
+  bool ok = fwrite(body->buf, 1, body->len, f) == body->len;
+  if (fclose(f) == 0 && ok) rename(tmp, path);
+  else unlink(tmp);
+}
+
 static size_t curl_sink(char *p, size_t size, size_t n, void *ud) {
   sb_append(ud, p, size * n);
   return size * n;
@@ -518,7 +539,7 @@ static bool claude_api_window(jspan_t obj, const char *pct_key, ai_quota_window_
 }
 
 static void claude_api_quota(ai_provider_usage_t *pu, const char *base_dir, ai_quota_window_t *scoped, int *n_scoped) {
-  char path[1024];
+  char path[1100];
   snprintf(path, sizeof(path), "%s/.credentials.json", base_dir);
   char *cred = slurp(path);
   if (!cred) return;
@@ -529,11 +550,7 @@ static void claude_api_quota(ai_provider_usage_t *pu, const char *base_dir, ai_q
   if (!*token) return;
 
   char dir[1024];
-  const char *xdg = getenv("XDG_CACHE_HOME");
-  const char *home = getenv("HOME");
-  if (xdg && *xdg) snprintf(dir, sizeof(dir), "%.1000s/ai-usage", xdg);
-  else snprintf(dir, sizeof(dir), "%.990s/.cache/ai-usage", home ? home : ".");
-  snprintf(path, sizeof(path), "%.1000s/claude-usage.json", dir);
+  cache_path("claude-usage.json", dir, path);
 
   /* ponytail: per-process retry gate, unsynchronised; a racing refresh just sends one extra request. */
   static time_t last_try = 0;
@@ -544,17 +561,7 @@ static void claude_api_quota(ai_provider_usage_t *pu, const char *base_dir, ai_q
     last_try = now;
     strbuf_t body;
     sb_init(&body, 4096);
-    if (claude_api_fetch(token, &body)) {
-      char tmp[1100];
-      snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-      mkdir(dir, 0700);
-      FILE *f = fopen(tmp, "wb");
-      if (f) {
-        bool ok = fwrite(body.buf, 1, body.len, f) == body.len;
-        if (fclose(f) == 0 && ok) rename(tmp, path);
-        else unlink(tmp);
-      }
-    }
+    if (claude_api_fetch(token, &body)) cache_write(dir, path, &body);
     free(body.buf);
   }
 
@@ -1108,6 +1115,244 @@ static int cmp_session_desc(const void *a, const void *b) {
   return 0;
 }
 
+/* Antigravity quota: `agy -p /usage --output-format json` (about 3 s, no model turn). The reply is cached
+ * like the Claude usage API so CLI and TUI share one call per AGY_USAGE_TTL seconds. */
+#define AGY_USAGE_TTL 60
+
+static bool jarray_next(jspan_t array, const char **cursor, jspan_t *value) {
+  const char *p = skip_ws(*cursor ? *cursor : array.p, array.end);
+  char separator = *cursor ? ',' : '[';
+  if (p >= array.end || *p != separator) return false;
+  p = skip_ws(p + 1, array.end);
+  if (p >= array.end || *p == ']') return false;
+  const char *end = skip_value(p, array.end);
+  if (end <= p || end >= array.end) return false;
+  *value = (jspan_t){p, end};
+  *cursor = end;
+  return true;
+}
+
+static bool agy_usage_fetch(strbuf_t *body) {
+  FILE *p = popen(
+      "PATH=\"$PATH:$HOME/.local/bin\" timeout -k 1 15 agy -p /usage --output-format json </dev/null 2>/dev/null", "r"
+  );
+  if (!p) return false;
+  char chunk[4096];
+  size_t n;
+  while ((n = fread(chunk, 1, sizeof(chunk), p)) > 0) sb_append(body, chunk, n);
+  return pclose(p) == 0 && body->buf && strstr(body->buf, "\"groups\"");
+}
+
+/* "Gemini Models" -> "Gemini", "Claude and GPT models" -> "Claude/GPT". */
+static void agy_group_label(const char *name, char *out, size_t cap) {
+  char tmp[64];
+  size_t n = 0;
+  for (const char *c = name; *c && n + 1 < sizeof(tmp);) {
+    if (!strncmp(c, " and ", 5)) {
+      tmp[n++] = '/';
+      c += 5;
+    } else tmp[n++] = *c++;
+  }
+  tmp[n] = '\0';
+  if (n > 7 && !strcasecmp(tmp + n - 7, " models")) tmp[n - 7] = '\0';
+  snprintf(out, cap, "%s", tmp);
+}
+
+static void agy_parse_quota(ai_provider_usage_t *pu, const char *json, double updated) {
+  jspan_t root = {json, json + strlen(json)}, command, data, groups, group;
+  if (!jobj_find(root, "command", &command) || !jobj_find(command, "data", &data) ||
+      !jobj_find(data, "groups", &groups))
+    return;
+  const char *gc = NULL;
+  while (jarray_next(groups, &gc, &group)) {
+    char name[64], label[16];
+    jspan_t buckets, b;
+    if (!jobj_get_str(group, "name", name, sizeof(name)) || !jobj_find(group, "buckets", &buckets)) continue;
+    agy_group_label(name, label, sizeof(label));
+    for (int weekly = 0; weekly < 2; ++weekly) { /* 5h row before 7d row within a group */
+      const char *bc = NULL;
+      while (pu->n_quotas < 4 && jarray_next(buckets, &bc, &b)) {
+        char window[16], reset[64];
+        double remaining;
+        if (!jobj_get_str(b, "window", window, sizeof(window)) || strcmp(window, weekly ? "weekly" : "5h") ||
+            !jobj_get_double(b, "remaining_fraction", &remaining) || !isfinite(remaining) || remaining < 0.0 ||
+            remaining > 1.0)
+          continue;
+        ai_quota_window_t *q = &pu->quotas[pu->n_quotas++];
+        memset(q, 0, sizeof(*q));
+        snprintf(q->label, sizeof(q->label), "%s %.12s", weekly ? "7d" : "5h", label);
+        q->window_seconds = weekly ? 7 * 86400 : 5 * 3600;
+        q->used_pct = (1.0 - remaining) * 100.0;
+        /* An untouched group reports reset_time 1970-01-01. */
+        q->has_reset = jobj_get_str(b, "reset_time", reset, sizeof(reset)) && parse_iso_ts(reset, &q->reset_epoch) &&
+                       q->reset_epoch > 0.0;
+        q->has_updated = true;
+        q->updated_epoch = updated;
+      }
+    }
+  }
+}
+
+static void agy_quota(ai_provider_usage_t *pu) {
+  char dir[1024], path[1100];
+  cache_path("agy-usage.json", dir, path);
+  /* ponytail: per-process retry gate, unsynchronised, same as the Claude usage API. */
+  static time_t last_try = 0;
+  struct stat st;
+  time_t now = time(NULL);
+  bool fresh = stat(path, &st) == 0 && now - st.st_mtime < AGY_USAGE_TTL;
+  if (!fresh && now - last_try >= AGY_USAGE_TTL) {
+    last_try = now;
+    strbuf_t body;
+    sb_init(&body, 4096);
+    if (agy_usage_fetch(&body)) cache_write(dir, path, &body);
+    free(body.buf);
+  }
+  char *buf = slurp(path);
+  if (buf && stat(path, &st) == 0) agy_parse_quota(pu, buf, (double)st.st_mtime);
+  free(buf);
+  snprintf(pu->quota_note, sizeof(pu->quota_note), "%s", pu->n_quotas ? "agy /usage" : "unavailable");
+}
+
+typedef struct {
+  char cid[128];
+  char title[256];
+  char cwd[512];
+} agy_summary_t;
+
+/* Titles and workspaces per conversation id from the CLI and IDE summary databases. */
+static agy_summary_t *agy_summaries(const char *base_dir, int *n_out) {
+  agy_summary_t *sums = NULL;
+  int n = 0, cap = 0;
+  const char *rels[] = {"antigravity-cli/conversation_summaries.db", "antigravity/conversation_summaries.db"};
+  for (int d = 0; d < 2; ++d) {
+    char db_path[1100];
+    struct stat st;
+    snprintf(db_path, sizeof(db_path), "%.1000s/%s", base_dir, rels[d]);
+    if (stat(db_path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    sqlite3 *db = open_sqlite_ro(db_path);
+    if (!db) continue;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(
+            db, "SELECT conversation_id, title, workspace_uris FROM conversation_summaries", -1, &stmt, NULL
+        ) == SQLITE_OK) {
+      while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *cid = (const char *)sqlite3_column_text(stmt, 0);
+        const char *title = (const char *)sqlite3_column_text(stmt, 1);
+        const char *ws = (const char *)sqlite3_column_text(stmt, 2);
+        if (!cid || !*cid) continue;
+        if (n >= cap) {
+          int ncap = cap ? cap * 2 : 32;
+          agy_summary_t *ns = realloc(sums, (size_t)ncap * sizeof(*ns));
+          if (!ns) continue;
+          sums = ns;
+          cap = ncap;
+        }
+        snprintf(sums[n].cid, sizeof(sums[n].cid), "%s", cid);
+        snprintf(sums[n].title, sizeof(sums[n].title), "%s", title ? title : "");
+        snprintf(sums[n].cwd, sizeof(sums[n].cwd), "%s", ws ? ws : "");
+        ++n;
+      }
+      sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+  }
+  *n_out = n;
+  return sums;
+}
+
+static void collect_antigravity(ai_provider_usage_t *pu, const char *base_dir, double cutoff_epoch) {
+  snprintf(pu->provider, sizeof(pu->provider), "antigravity");
+  agy_quota(pu);
+
+  int n_sums = 0;
+  agy_summary_t *sums = agy_summaries(base_dir, &n_sums);
+  char pattern[1100];
+  snprintf(
+      pattern,
+      sizeof(pattern),
+      "%.1000s/{antigravity,antigravity-cli}/brain/*/.system_generated/logs/transcript.jsonl",
+      base_dir
+  );
+  glob_t g;
+  if (glob(pattern, GLOB_BRACE | GLOB_NOSORT, NULL, &g) != 0) {
+    free(sums);
+    return;
+  }
+  char *line = NULL;
+  size_t line_cap = 0;
+  for (size_t i = 0; i < g.gl_pathc; ++i) {
+    const char *tpath = g.gl_pathv[i];
+    struct stat st;
+    if (stat(tpath, &st) != 0 || (cutoff_epoch > 0.0 && (double)st.st_mtime < cutoff_epoch)) continue;
+
+    char cid[128] = "";
+    const char *cs = strstr(tpath, "/brain/");
+    if (cs) {
+      cs += 7;
+      const char *ce = strchr(cs, '/');
+      if (ce) snprintf(cid, sizeof(cid), "%.*s", (int)(ce - cs), cs);
+    }
+    const char *title = "", *cwd = "";
+    for (int k = 0; k < n_sums; ++k)
+      if (!strcmp(sums[k].cid, cid)) {
+        title = sums[k].title;
+        cwd = sums[k].cwd;
+      }
+
+    FILE *f = fopen(tpath, "r");
+    if (!f) continue;
+    /* Newer transcripts carry "model" on each response; older ones only a "Model Selection ... to X." input. */
+    char cur_model[128] = "agy-default";
+    ssize_t llen;
+    while ((llen = getline(&line, &line_cap, f)) > 0) {
+      jspan_t root = {line, line + llen};
+      char ltype[32];
+      if (!jobj_get_str(root, "type", ltype, sizeof(ltype))) continue;
+      if (!strcmp(ltype, "USER_INPUT") && strstr(line, "Model Selection")) {
+        char content[4096];
+        const char *to = jobj_get_str(root, "content", content, sizeof(content)) ? strstr(content, "Model Selection")
+                                                                                   : NULL;
+        if (to && (to = strstr(to, " to "))) {
+          to += 4;
+          size_t mlen = strcspn(to, ".\r\n");
+          if (mlen > 0 && mlen < sizeof(cur_model)) snprintf(cur_model, sizeof(cur_model), "%.*s", (int)mlen, to);
+        }
+        continue;
+      }
+      if (strcmp(ltype, "PLANNER_RESPONSE")) continue;
+      jobj_get_str(root, "model", cur_model, sizeof(cur_model));
+      char ts_str[64];
+      double ts = (double)st.st_mtime;
+      if (jobj_get_str(root, "created_at", ts_str, sizeof(ts_str))) parse_iso_ts(ts_str, &ts);
+      if (cutoff_epoch > 0.0 && ts < cutoff_epoch) continue;
+      int64_t inp = jobj_get_i64(root, "input_tokens", 0);
+      int64_t cache_r = jobj_get_i64(root, "cache_read_tokens", 0);
+      int64_t out = jobj_get_i64(root, "output_tokens", 0);
+      if (inp == 0 && cache_r == 0 && out == 0) continue;
+
+      int64_t tok = record_turn(pu, ts, cur_model, inp, cache_r, 0, out, 0);
+      ai_session_info_t *s = session_get_or_add(pu, cid);
+      if (!s) continue;
+      if (s->turns == 0) {
+        snprintf(s->cwd, sizeof(s->cwd), "%s", cwd);
+        snprintf(s->title, sizeof(s->title), "%s", title);
+      }
+      s->turns += 1;
+      s->total_tokens += tok;
+      if (ts >= s->updated_epoch) {
+        s->updated_epoch = ts;
+        snprintf(s->model, sizeof(s->model), "%s", cur_model);
+      }
+    }
+    fclose(f);
+  }
+  free(line);
+  globfree(&g);
+  free(sums);
+  pu->sessions_count = pu->n_sessions;
+}
+
 static int cmp_model_desc(const void *a, const void *b) {
   const ai_keyed_stats_t *ma = (const ai_keyed_stats_t *)a;
   const ai_keyed_stats_t *mb = (const ai_keyed_stats_t *)b;
@@ -1130,7 +1375,8 @@ void ai_usage_collect(
     int provider_mask,
     double now_override,
     const char *claude_dir,
-    const char *codex_dir
+    const char *codex_dir,
+    const char *antigravity_dir
 ) {
   memset(out, 0, sizeof(*out));
   double cur_now = now_override > 0.0 ? now_override : (double)time(NULL);
@@ -1140,9 +1386,10 @@ void ai_usage_collect(
 
   const char *home = getenv("HOME");
   if (!home) home = "";
-  char def_claude[512], def_codex[512];
+  char def_claude[512], def_codex[512], def_agy[512];
   snprintf(def_claude, sizeof(def_claude), "%s/.claude", home);
   snprintf(def_codex, sizeof(def_codex), "%s/.codex", home);
+  snprintf(def_agy, sizeof(def_agy), "%s/.gemini", home);
 
   if (provider_mask & AI_PROVIDER_CLAUDE) {
     collect_claude(
@@ -1152,6 +1399,13 @@ void ai_usage_collect(
   if (provider_mask & AI_PROVIDER_CODEX) {
     collect_codex(
         &out->providers[out->n_providers++], (codex_dir && *codex_dir) ? codex_dir : def_codex, cutoff
+    );
+  }
+  if (provider_mask & AI_PROVIDER_ANTIGRAVITY) {
+    collect_antigravity(
+        &out->providers[out->n_providers++],
+        (antigravity_dir && *antigravity_dir) ? antigravity_dir : def_agy,
+        cutoff
     );
   }
 
@@ -1270,10 +1524,15 @@ char *ai_usage_report_to_json(const ai_usage_report_t *r) {
 }
 
 char *ai_usage_collect_json(
-    int days, int provider_mask, double now_override, const char *claude_dir, const char *codex_dir
+    int days,
+    int provider_mask,
+    double now_override,
+    const char *claude_dir,
+    const char *codex_dir,
+    const char *antigravity_dir
 ) {
   ai_usage_report_t rep;
-  ai_usage_collect(&rep, days, provider_mask, now_override, claude_dir, codex_dir);
+  ai_usage_collect(&rep, days, provider_mask, now_override, claude_dir, codex_dir, antigravity_dir);
   char *json = ai_usage_report_to_json(&rep);
   ai_usage_report_free(&rep);
   return json;
