@@ -262,7 +262,7 @@ int main(int argc, char **argv) {
   bool show_models = false;
   bool show_daily = false;
   bool show_sessions = false;
-  bool emit_json = false;
+  bool emit_json = false, refresh_only = false;
   int mask = 0;
 
   for (int i = 1; i < argc; ++i) {
@@ -278,6 +278,8 @@ int main(int argc, char **argv) {
       show_sessions = true;
     } else if (strcmp(argv[i], "--json") == 0) {
       emit_json = true;
+    } else if (strcmp(argv[i], "--refresh-quotas") == 0) {
+      refresh_only = true;
     } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
       config_path = argv[++i];
     } else if (strcmp(argv[i], "--provider") == 0 && i + 1 < argc) {
@@ -287,7 +289,7 @@ int main(int argc, char **argv) {
       else if (strcmp(p, "antigravity") == 0) mask |= AI_PROVIDER_ANTIGRAVITY;
     } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
       printf("Usage: ai-usage [--days N] [--all] [--provider claude|codex|antigravity] [--config PATH] "
-             "[--models] [--daily] [--sessions] [--json]\n");
+             "[--models] [--daily] [--sessions] [--json] [--refresh-quotas]\n");
       return 0;
     }
   }
@@ -299,6 +301,13 @@ int main(int argc, char **argv) {
   }
   if (mask == 0) mask = cfg.mask;
   if (days < 0) days = cfg.days;
+  if (refresh_only) {
+    int failed = mask & (AI_PROVIDER_CLAUDE | AI_PROVIDER_ANTIGRAVITY);
+    failed &= ~ai_usage_refresh_quotas(mask, cfg.claude_dir, true, NULL, NULL, NULL);
+    if (failed & AI_PROVIDER_CLAUDE) fprintf(stderr, "ai-usage: claude quota not refreshed\n");
+    if (failed & AI_PROVIDER_ANTIGRAVITY) fprintf(stderr, "ai-usage: antigravity quota not refreshed\n");
+    return failed ? 1 : 0;
+  }
   int eff_days = (all || days <= 0) ? 0 : days;
 
   ai_usage_report_t rep;

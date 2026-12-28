@@ -61,7 +61,7 @@ days: 7
 ```
 
 Antigravity quota comes from `agy -p /usage --output-format json` (cached for
-60 s in `~/.cache/ai-usage/agy-usage.json`); tokens and sessions come from the
+5 min in `~/.cache/ai-usage/agy-usage.json`); tokens and sessions come from the
 transcripts under `~/.gemini/antigravity{,-cli}/brain`. The GTK dashboard shows
 Claude and Codex only.
 
@@ -94,7 +94,7 @@ use ASCII borders and bars, and terminals without color use monochrome styling.
 | `PageDown` / `PageUp`, `Home` / `End` | Scroll by page or jump to either end |
 | `p` | Cycle all, Claude and Codex |
 | `d` | Cycle 1, 7, 30 days, and all time |
-| `r` | Refresh usage |
+| `r` | Refresh usage and fetch quotas now, even if the cache is fresh |
 | `q` | Quit |
 
 The default is seven days, all providers, and automatic refresh every 60 seconds.
@@ -109,12 +109,15 @@ the terminal is restored before waiting for any running collection to finish.
 
 - Claude quota (5h, 7d and per-model weekly limits such as Fable) comes from
   Anthropic's OAuth usage endpoint, using the token in
-  `~/.claude/.credentials.json`. The reply is cached for 60 s in
+  `~/.claude/.credentials.json`. The reply is cached for 5 min in
   `~/.cache/ai-usage/claude-usage.json`, shared by the CLI, TUI and GTK app.
   Saved readings from `~/.claude/usage-history.jsonl` are used when the API is
   unavailable.
 - Codex quota comes from local session logs and refreshes when Codex records a
   new quota snapshot.
+
+`ai-usage --refresh-quotas` fetches the Claude and Antigravity quotas into the
+cache, whatever its age, and prints no report.
 
 The pace estimate extrapolates the average usage rate in the current quota
 window. A projection over 100% means that pace would exhaust quota before reset.

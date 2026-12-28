@@ -41,7 +41,10 @@ add_test(NAME config_unit_tests COMMAND test-ai-usage-config)
 
 add_executable(test-ai-usage-tui tests/test_tui.c)
 target_link_libraries(test-ai-usage-tui PRIVATE util)
-add_test(NAME tui_interaction_tests COMMAND test-ai-usage-tui $<TARGET_FILE:ai-usage-tui>)
+add_library(fake-curl MODULE tests/fake_curl.c)
+target_link_libraries(fake-curl PRIVATE PkgConfig::CURL ${CMAKE_DL_LIBS})
+add_test(NAME tui_interaction_tests COMMAND test-ai-usage-tui
+    $<TARGET_FILE:ai-usage-tui> $<TARGET_FILE:ai-usage> $<TARGET_FILE:fake-curl>)
 set_tests_properties(tui_interaction_tests PROPERTIES TIMEOUT 25)
 add_test(NAME tui_help COMMAND ai-usage-tui --help)
 set_tests_properties(tui_help PROPERTIES PASS_REGULAR_EXPRESSION "Keys: 1-4/Tab")

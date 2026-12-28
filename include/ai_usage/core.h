@@ -118,10 +118,16 @@ void ai_usage_collect_ex(
     const char *antigravity_dir
 );
 
-bool ai_usage_refresh_quotas(
+/* Fetches expired quota caches; force also refetches fresh ones and skips the retry throttle.
+ * on_update (optional) runs on the calling thread after each provider's cache is written.
+ * Returns the AI_PROVIDER_* mask of the caches written. */
+int ai_usage_refresh_quotas(
     int provider_mask,
     const char *claude_dir,
-    const volatile sig_atomic_t *cancel
+    bool force,
+    const volatile sig_atomic_t *cancel,
+    void (*on_update)(void *),
+    void *user
 );
 
 void ai_usage_report_free(ai_usage_report_t *r);

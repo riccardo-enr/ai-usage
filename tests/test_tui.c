@@ -33,7 +33,11 @@ static void cleanup(void) {
   const char *files[] = {
       "/.claude/projects/demo/session.jsonl",
       "/.claude/usage-history.jsonl",
+      "/.claude/.credentials.json",
+      "/claude-reply.json",
+      "/agy.runs",
       "/ai-usage/agy-usage.json",
+      "/ai-usage/claude-usage.json",
       "/ai-usage/log-cache.sqlite",
       "/ai-usage/log-cache.sqlite-wal",
       "/ai-usage/log-cache.sqlite-shm",
@@ -159,12 +163,48 @@ static double finish_within(int signal_number, double max_seconds) {
   return elapsed;
 }
 
+/* The body fake_curl.c serves in place of the Claude usage API. */
+static void claude_reply(double used_pct) {
+  char path[512];
+  snprintf(path, sizeof(path), "%s/claude-reply.json", fixture);
+  FILE *file = fopen(path, "w");
+  require(file != NULL, "open Claude reply");
+  fprintf(
+      file,
+      "{\"five_hour\":{\"utilization\":%.1f,\"resets_at\":\"2099-01-01T00:00:00Z\"},"
+      "\"seven_day\":{\"utilization\":12.0,\"resets_at\":\"2099-01-01T00:00:00Z\"}}",
+      used_pct
+  );
+  require(fclose(file) == 0, "write Claude reply");
+}
+
+static void age_cache(const char *name, int seconds) {
+  char path[512];
+  snprintf(path, sizeof(path), "%s/ai-usage/%s", fixture, name);
+  struct timespec then = {.tv_sec = time(NULL) - seconds};
+  struct timespec times[2] = {then, then};
+  require(utimensat(AT_FDCWD, path, times, 0) == 0, "set cache age");
+}
+
+static int agy_runs(void) {
+  char path[512];
+  snprintf(path, sizeof(path), "%s/agy.runs", fixture);
+  struct stat st;
+  return stat(path, &st) == 0 ? (int)st.st_size : 0; /* the stub appends one byte per run */
+}
+
+static void expect_agy_runs(int count) {
+  double deadline = monotonic_seconds() + 5.0;
+  while (agy_runs() < count && monotonic_seconds() < deadline) drain(20);
+  require(agy_runs() == count, "number of agy runs");
+}
+
 static void finish(int signal_number) {
   finish_within(signal_number, 5.0);
 }
 
 int main(int argc, char **argv) {
-  require(argc == 2, "expected TUI executable path");
+  require(argc == 4, "expected TUI, CLI and fake curl paths");
   atexit(cleanup);
   snprintf(fixture, sizeof(fixture), "/tmp/ai-usage-tui-test-XXXXXX");
   require(mkdtemp(fixture) != NULL, "create fixture");
@@ -301,6 +341,59 @@ int main(int argc, char **argv) {
     }
     fclose(file);
   }
+
+  /* Claude's quota is drawn while agy (the 10 s stub) is still running. */
+  snprintf(path, sizeof(path), "%s/.claude/.credentials.json", fixture);
+  file = fopen(path, "w");
+  require(file != NULL, "open credentials fixture");
+  fputs("{\"claudeAiOauth\":{\"accessToken\":\"test-token\"}}", file);
+  require(fclose(file) == 0, "write credentials fixture");
+  snprintf(path, sizeof(path), "%s/claude-reply.json", fixture);
+  require(setenv("FAKE_CLAUDE_REPLY", path, 1) == 0 && setenv("LD_PRELOAD", argv[3], 1) == 0, "preload fake curl");
+  claude_reply(61.5);
+  t0 = monotonic_seconds();
+  launch_sized(argv[1], NULL, 30, 90, bindir);
+  expect_within("61.5", t0, 2.0);
+  finish_within(0, 0.5);
+
+  /* Caches 4 min old are fresh: opening fetches nothing, while each `r` fetches both providers again. */
+  snprintf(path, sizeof(path), "%s/agy", bindir);
+  file = fopen(path, "w");
+  require(file != NULL, "replace stub agy");
+  fprintf(file, "#!/bin/sh\nprintf x >> '%s/agy.runs'\nexec cat '%s/ai-usage/agy-usage.json'\n", fixture, fixture);
+  require(fclose(file) == 0, "close stub agy");
+  age_cache("agy-usage.json", 240);
+  age_cache("claude-usage.json", 240);
+  claude_reply(83.2);
+  launch_sized(argv[1], NULL, 30, 90, bindir);
+  expect("61.5");
+  drain(300);
+  drain(300);
+  require(!strstr(output, "83.2") && agy_runs() == 0, "fresh caches must not be fetched on open");
+  key("r");
+  expect("83.2");
+  expect_agy_runs(1);
+  claude_reply(94.7);
+  key("r");
+  expect("94.7");
+  expect_agy_runs(2);
+  finish(0);
+
+  /* The timer's command fetches although both caches are fresh. */
+  claude_reply(37.5);
+  char command[2048];
+  snprintf(
+      command,
+      sizeof(command),
+      "HOME='%s' XDG_CACHE_HOME='%s' PATH='%s':\"$PATH\" '%s' --refresh-quotas && grep -q 37.5 '%s/ai-usage/claude-usage.json'",
+      fixture,
+      fixture,
+      bindir,
+      argv[2],
+      fixture
+  );
+  require(system(command) == 0, "--refresh-quotas must fetch fresh caches");
+  expect_agy_runs(3);
 
   printf("TUI pseudo-terminal tests passed (cached startup: %.1fms, quit during agy: %.1fms).\n", startup_ms, quit_ms);
   return 0;

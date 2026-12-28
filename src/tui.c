@@ -28,7 +28,7 @@ typedef struct {
   pthread_mutex_t mutex;
   pthread_cond_t local_wake;
   pthread_cond_t quota_wake;
-  bool stop, local_requested, local_busy, quota_requested, quota_busy, ready;
+  bool stop, local_requested, local_busy, quota_requested, quota_force, quota_busy, ready;
   int days;
   int wake_fd[2];
   volatile sig_atomic_t cancel;
@@ -84,35 +84,44 @@ static void *local_worker(void *arg) {
   return NULL;
 }
 
+/* A provider's quota cache was just written: redraw it now, even if another provider is still pending. */
+static void quota_updated(void *arg) {
+  collector_t *c = arg;
+  pthread_mutex_lock(&c->mutex);
+  c->local_requested = true;
+  pthread_cond_signal(&c->local_wake);
+  pthread_mutex_unlock(&c->mutex);
+}
+
 static void *quota_worker(void *arg) {
   collector_t *c = arg;
   pthread_mutex_lock(&c->mutex);
   while (!c->stop) {
     while (!c->quota_requested && !c->stop) pthread_cond_wait(&c->quota_wake, &c->mutex);
     if (c->stop) break;
-    c->quota_requested = false;
+    bool force = c->quota_force;
+    c->quota_requested = c->quota_force = false;
     c->quota_busy = true;
     pthread_mutex_unlock(&c->mutex);
-    bool updated = ai_usage_refresh_quotas(collect_mask, cfg.claude_dir, &c->cancel);
+    ai_usage_refresh_quotas(collect_mask, cfg.claude_dir, force, &c->cancel, quota_updated, c);
     pthread_mutex_lock(&c->mutex);
     c->quota_busy = false;
-    if (updated && !c->stop) {
-      c->local_requested = true;
-      pthread_cond_signal(&c->local_wake);
-    }
     poke_ui(c);
   }
   pthread_mutex_unlock(&c->mutex);
   return NULL;
 }
 
-static void request_collect(collector_t *c, int days, bool refresh_quotas) {
+typedef enum { QUOTA_KEEP, QUOTA_IF_EXPIRED, QUOTA_FORCE } quota_mode_t;
+
+static void request_collect(collector_t *c, int days, quota_mode_t quotas) {
   pthread_mutex_lock(&c->mutex);
   c->days = days;
   c->local_requested = true;
   pthread_cond_signal(&c->local_wake);
-  if (refresh_quotas) {
+  if (quotas != QUOTA_KEEP) {
     c->quota_requested = true;
+    if (quotas == QUOTA_FORCE) c->quota_force = true;
     pthread_cond_signal(&c->quota_wake);
   }
   pthread_mutex_unlock(&c->mutex);
@@ -656,7 +665,7 @@ int main(int argc, char **argv) {
   int view = 0, offset = 0;
   bool quit = false;
   time_t last_request = time(NULL);
-  request_collect(&collector, days, true);
+  request_collect(&collector, days, QUOTA_IF_EXPIRED);
   while (!quit && !interrupted) {
     pthread_mutex_lock(&collector.mutex);
     if (collector.ready) {
@@ -669,7 +678,7 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&collector.mutex);
     time_t now = time(NULL);
     if (!busy && refresh_seconds && difftime(now, last_request) >= refresh_seconds) {
-      request_collect(&collector, days, true);
+      request_collect(&collector, days, QUOTA_IF_EXPIRED);
       last_request = now;
       busy = true;
     }
@@ -765,9 +774,9 @@ int main(int argc, char **argv) {
     } else if (key == 'd') {
       days = days == 1 ? 7 : days == 7 ? 30 : days == 30 ? 0 : 1;
       offset = 0;
-      request_collect(&collector, days, false);
+      request_collect(&collector, days, QUOTA_KEEP);
     } else if (key == 'r') {
-      request_collect(&collector, days, true);
+      request_collect(&collector, days, QUOTA_FORCE);
       last_request = now;
     } else if (key == 'j' || key == KEY_DOWN) {
       if (offset < INT_MAX) ++offset;

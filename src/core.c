@@ -471,7 +471,7 @@ static sqlite3 *open_sqlite_ro(const char *path) {
 /* Anthropic's OAuth usage endpoint (what Claude Code's /usage shows). The raw reply is cached on disk so the
  * CLI, TUI and GTK share one request per CLAUDE_USAGE_TTL seconds. */
 #define CLAUDE_USAGE_URL "https://api.anthropic.com/api/oauth/usage"
-#define CLAUDE_USAGE_TTL 60
+#define CLAUDE_USAGE_TTL 300 /* longer than the 4 min period of ai-usage-quota.timer */
 
 static char *slurp(const char *path) {
   FILE *f = fopen(path, "rb");
@@ -1398,7 +1398,7 @@ static int cmp_session_desc(const void *a, const void *b) {
 
 /* Antigravity quota: `agy -p /usage --output-format json` (about 3 s, no model turn). The reply is cached
  * like the Claude usage API so CLI and TUI share one call per AGY_USAGE_TTL seconds. */
-#define AGY_USAGE_TTL 60
+#define AGY_USAGE_TTL 300 /* longer than the 4 min period of ai-usage-quota.timer */
 
 static bool jarray_next(jspan_t array, const char **cursor, jspan_t *value) {
   const char *p = skip_ws(*cursor ? *cursor : array.p, array.end);
@@ -1740,10 +1740,15 @@ static int cmp_day_desc(const void *a, const void *b) {
   return strcmp(db->key, da->key);
 }
 
-bool ai_usage_refresh_quotas(
-    int provider_mask, const char *claude_dir, const volatile sig_atomic_t *cancel
+int ai_usage_refresh_quotas(
+    int provider_mask,
+    const char *claude_dir,
+    bool force,
+    const volatile sig_atomic_t *cancel,
+    void (*on_update)(void *),
+    void *user
 ) {
-  if (cancel && *cancel) return false;
+  if (cancel && *cancel) return 0;
   const char *home = getenv("HOME");
   if (!home) home = "";
   char def_claude[512];
@@ -1756,7 +1761,7 @@ bool ai_usage_refresh_quotas(
 
   time_t now = time(NULL);
   struct stat st;
-  bool updated = false;
+  int updated = 0;
 
   /* 1. Spawn agy /usage first so it runs concurrently with Claude's HTTPS request. */
   char agy_dir[1024], agy_path[1100];
@@ -1764,11 +1769,11 @@ bool ai_usage_refresh_quotas(
   bool agy_started = false;
   if (provider_mask & AI_PROVIDER_ANTIGRAVITY) {
     cache_path("agy-usage.json", agy_dir, agy_path);
-    bool fresh = stat(agy_path, &st) == 0 && now - st.st_mtime < AGY_USAGE_TTL;
+    bool fresh = !force && stat(agy_path, &st) == 0 && now - st.st_mtime < AGY_USAGE_TTL;
     bool should_try = false;
     if (!fresh) {
       pthread_mutex_lock(&retry_mu);
-      if (strcmp(agy_last_path, agy_path) != 0 || now - agy_last_try >= AGY_USAGE_TTL) {
+      if (force || strcmp(agy_last_path, agy_path) != 0 || now - agy_last_try >= AGY_USAGE_TTL) {
         agy_last_try = now;
         snprintf(agy_last_path, sizeof(agy_last_path), "%s", agy_path);
         should_try = true;
@@ -1782,11 +1787,11 @@ bool ai_usage_refresh_quotas(
   if ((provider_mask & AI_PROVIDER_CLAUDE) && !(cancel && *cancel)) {
     char cl_dir[1024], cl_path[1100], token[512];
     cache_path("claude-usage.json", cl_dir, cl_path);
-    bool fresh = stat(cl_path, &st) == 0 && now - st.st_mtime < CLAUDE_USAGE_TTL;
+    bool fresh = !force && stat(cl_path, &st) == 0 && now - st.st_mtime < CLAUDE_USAGE_TTL;
     if (!fresh && claude_read_oauth_token(cdir, token, sizeof(token))) {
       bool should_try = false;
       pthread_mutex_lock(&retry_mu);
-      if (strcmp(claude_last_path, cl_path) != 0 || now - claude_last_try >= CLAUDE_USAGE_TTL) {
+      if (force || strcmp(claude_last_path, cl_path) != 0 || now - claude_last_try >= CLAUDE_USAGE_TTL) {
         claude_last_try = now;
         snprintf(claude_last_path, sizeof(claude_last_path), "%s", cl_path);
         should_try = true;
@@ -1797,7 +1802,8 @@ bool ai_usage_refresh_quotas(
         sb_init(&body, 4096);
         if (claude_api_fetch(token, &body, cancel)) {
           cache_write(cl_dir, cl_path, &body);
-          updated = true;
+          updated |= AI_PROVIDER_CLAUDE;
+          if (on_update) on_update(user);
         }
         free(body.buf);
       }
@@ -1810,7 +1816,8 @@ bool ai_usage_refresh_quotas(
     sb_init(&body, 4096);
     if (agy_wait(&agy_proc, &body, cancel)) {
       cache_write(agy_dir, agy_path, &body);
-      updated = true;
+      updated |= AI_PROVIDER_ANTIGRAVITY;
+      if (on_update) on_update(user);
     }
     free(body.buf);
   }
@@ -1846,7 +1853,7 @@ void ai_usage_collect_ex(
   const char *eff_agy = (antigravity_dir && *antigravity_dir) ? antigravity_dir : def_agy;
 
   if (!(flags & AI_COLLECT_CACHE_ONLY)) {
-    ai_usage_refresh_quotas(provider_mask, eff_claude, NULL);
+    ai_usage_refresh_quotas(provider_mask, eff_claude, false, NULL, NULL, NULL);
   }
 
   if (provider_mask & AI_PROVIDER_CLAUDE) {
