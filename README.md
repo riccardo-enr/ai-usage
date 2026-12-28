@@ -114,28 +114,35 @@ and uses defaults). Needs libyaml (`yaml-0.1`) to build.
 ## Terminal dashboard
 
 Run `pixi run tui` in an interactive terminal, or run the installed
-`~/.local/bin/ai-usage-tui`. Overview shows summary metrics and provider cards
-with quota bars, reset times, projected usage, reading sources, and token totals.
-Cards sit side by side at 120 columns and above, and stack in narrower terminals.
-The Catppuccin Mocha palette uses muted borders with peach, blue, and green
-provider accents; projections above 100% use soft rose text. The vertical bar
-marker shows elapsed window time. Custom terminal colors are restored on exit.
-Models and Daily show token breakdowns;
-Sessions shows recorded sessions. Below 135 columns, token tables show turns,
-total, input, and combined output plus reasoning; wider terminals also show
-cache and separate reasoning counts. Session totals appear before model names.
-Long fields clip at display-cell boundaries; resize wider to see more detail.
+`~/.local/bin/ai-usage-tui`. The top lines show the totals for the selected
+providers and time range. Overview has one card per provider, with a row per
+quota: percent used, a bar, when it resets, and how it is going.
+
+- The bar is the share of the limit used. The vertical mark on it is the time
+  passed in the window.
+- `~36% at reset` is where you end up at the current pace. `runs out in 48m`, in
+  soft rose, means the limit is reached before the reset.
+- `read 2d ago` is the last known value, without a pace estimate. Codex reports
+  its quota only while it is used.
+
+All three cards fit on 80x24. They sit side by side at 120 columns and above.
+Models is sorted by tokens, Daily and Sessions newest first. Below 135 columns,
+token tables show turns, total, input, and combined output plus reasoning; wider
+terminals also show cache and separate reasoning counts. Long paths keep their
+end. The Catppuccin Mocha palette uses muted borders with peach, blue, and green
+provider accents, and custom terminal colors are restored on exit.
 UTF-8 locales use rounded card borders and fractional block bars. Other locales
 use ASCII borders and bars, and terminals without color use monochrome styling.
 
 | Key | Action |
 | --- | --- |
-| `1` - `4`, `Tab` | Select Overview, Models, Daily, or Sessions |
+| `1` - `4`, `Tab`, left / right | Select Overview, Models, Daily, or Sessions |
 | `j` / `k`, down / up | Scroll one row |
 | `PageDown` / `PageUp`, `Home` / `End` | Scroll by page or jump to either end |
 | `p` | Cycle all, Claude, Codex, and Antigravity |
 | `d` | Cycle 1, 7, 30 days, and all time |
 | `r` | Refresh usage and fetch quotas now, even if the cache is fresh |
+| `?` | Show the keys and how to read a card; `?` or `Esc` closes it |
 | `q` | Quit |
 
 The default is seven days, all providers, and automatic refresh every 60 seconds.

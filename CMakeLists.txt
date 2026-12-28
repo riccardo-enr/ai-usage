@@ -23,7 +23,7 @@ target_link_libraries(ai_usage_core PUBLIC PkgConfig::SQLITE3 PkgConfig::YAML Pk
 add_executable(ai-usage src/cli.c)
 target_link_libraries(ai-usage PRIVATE ai_usage_core)
 
-add_executable(ai-usage-tui src/tui.c)
+add_executable(ai-usage-tui src/tui.c src/tui_draw.c src/tui_overview.c src/tui_tables.c)
 target_compile_definitions(ai-usage-tui PRIVATE AI_USAGE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(ai-usage-tui PRIVATE ai_usage_core PkgConfig::NCURSESW Threads::Threads)
 

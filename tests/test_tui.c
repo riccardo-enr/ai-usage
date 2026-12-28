@@ -310,7 +310,7 @@ int main(int argc, char **argv) {
   key("1");
   expect("25.0%");
   key("p");
-  expect("claude");
+  expect("Claude");
   key("d");
   expect("30");
   key("r");
@@ -327,11 +327,11 @@ int main(int argc, char **argv) {
   require(ioctl(terminal, TIOCSWINSZ, &normal) == 0, "resize normal");
   expect("25.0%");
   key("p");
-  expect("codex");
+  expect("odex"); /* only the characters that differ from "Claude" are redrawn */
   key("2");
   expect("No usage");
   key("p");
-  expect("antigravity");
+  expect("Antigravity");
   key("1");
   expect("5h Gemini");
   expect("40.0%");
@@ -370,7 +370,7 @@ int main(int argc, char **argv) {
   launch_sized(argv[1], NULL, 30, 90, bindir);
   expect_within("25.0%", t0, 0.5);
   expect_within("40.0%", t0, 0.5);
-  expect_within("(cached)", t0, 0.5);
+  expect_within("read 1h ago", t0, 0.5);
   expect_within("Refreshing...", t0, 0.5);
   double startup_ms = (monotonic_seconds() - t0) * 1000.0;
   char pid_path[512];
@@ -454,6 +454,55 @@ int main(int argc, char **argv) {
   drain(200);
   drain(200);
   finish_within(0, 0.5);
+
+  /* Help opens over any view and closes again. */
+  launch_sized(argv[1], NULL, 24, 90, bindir);
+  expect("37.5%");
+  key("?");
+  expect("runs out in 48m");
+  key("?");
+  expect("37.5%");
+  key("?");
+  expect("runs out in 48m");
+  key("\033");
+  expect("37.5%");
+  finish(0);
+
+  /* 80% used with half of the window left runs out in 37 min; a week-old session is listed after a new one. */
+  snprintf(path, sizeof(path), "%s/ai-usage/claude-usage.json", fixture);
+  file = fopen(path, "w");
+  require(file != NULL, "open Claude cache");
+  time_t reset = time(NULL) + 9000;
+  gmtime_r(&reset, &utc);
+  strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &utc);
+  fprintf(file, "{\"five_hour\":{\"utilization\":80.0,\"resets_at\":\"%s\"}}", timestamp);
+  require(fclose(file) == 0, "write Claude cache");
+  age_cache("agy-usage.json", 0);
+  snprintf(path, sizeof(path), "%s/.claude/projects/demo/session.jsonl", fixture);
+  file = fopen(path, "w");
+  require(file != NULL, "rewrite sessions");
+  for (int i = 0; i < 2; ++i) {
+    time_t when = time(NULL) - (i ? 60 : 4 * 86400);
+    gmtime_r(&when, &utc);
+    strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    fprintf(
+        file,
+        "{\"type\":\"assistant\",\"timestamp\":\"%s\",\"sessionId\":\"s%d\",\"cwd\":\"/work/%s\",\"message\":{"
+        "\"id\":\"m%d\",\"model\":\"tui-test-model\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
+        timestamp,
+        i,
+        i ? "newer-project" : "older-project",
+        i
+    );
+  }
+  require(fclose(file) == 0, "write sessions");
+  launch_sized(argv[1], NULL, 24, 90, bindir);
+  expect("runs out in 37m");
+  key("4");
+  expect("older-project");
+  expect("newer-project");
+  require(strstr(output, "newer-project") < strstr(output, "older-project"), "newest session first");
+  finish(0);
 
   /* The terminal disappears and SIGHUP is ignored: the TUI must exit instead of spinning. */
   ignore_hangup = true;

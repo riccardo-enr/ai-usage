@@ -3,21 +3,16 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 #include "ai_usage/config.h"
-#include "ai_usage/core.h"
+#include "tui.h"
 
-#include <curses.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <locale.h>
 #include <langinfo.h>
-#include <wchar.h>
-#include <wctype.h>
-#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,14 +30,11 @@ typedef struct {
   ai_usage_report_t result;
 } collector_t;
 
-typedef struct {
-  int offset, line, height, width;
-} canvas_t;
-
 static volatile sig_atomic_t interrupted;
 static ai_config_t cfg;
 static int collect_mask;
 static const char *providers[] = {"all", "claude", "codex", "antigravity"};
+static const int provider_bits[] = {0, AI_PROVIDER_CLAUDE, AI_PROVIDER_CODEX, AI_PROVIDER_ANTIGRAVITY};
 #define N_PROVIDERS ((int)(sizeof(providers) / sizeof(providers[0])))
 static const char *views[] = {"Overview", "Models", "Daily", "Sessions"};
 
@@ -127,400 +119,198 @@ static void request_collect(collector_t *c, int days, quota_mode_t quotas) {
   pthread_mutex_unlock(&c->mutex);
 }
 
-enum { MUTED = 1, CLAUDE, CODEX, ANTIGRAVITY, WARNING, DANGER, HEADING, TRACK, TAB };
-static bool unicode_ui, color_ui;
-static short saved_palette[10][3];
-static bool palette_changed[10];
-
-static void init_theme(void) {
-  start_color();
-  int background = use_default_colors() == OK ? -1 : COLOR_BLACK;
-  const int rgb[][3] = {
-      {166, 173, 200},
-      {250, 179, 135},
-      {137, 180, 250},
-      {166, 227, 161},
-      {249, 226, 175},
-      {243, 139, 168},
-      {205, 214, 244},
-      {108, 112, 134},
-      {49, 50, 68},
-      {203, 147, 245}
-  };
-  short colors[] = {146, 216, 111, 151, 223, 211, 189, 242, 236, 181};
-  if (COLORS >= 256 && can_change_color()) {
-    for (int i = 0; i < 10; ++i) {
-      short slot = (short)(240 + i);
-      if (color_content(slot, &saved_palette[i][0], &saved_palette[i][1], &saved_palette[i][2]) == OK &&
-          init_color(
-              slot,
-              (short)(rgb[i][0] * 1000 / 255),
-              (short)(rgb[i][1] * 1000 / 255),
-              (short)(rgb[i][2] * 1000 / 255)
-          ) == OK) {
-        palette_changed[i] = true;
-        colors[i] = slot;
-      }
-    }
-  } else if (COLORS < 256) {
-    short basic[] = {
-        COLOR_WHITE,
-        COLOR_YELLOW,
-        COLOR_BLUE,
-        COLOR_GREEN,
-        COLOR_YELLOW,
-        COLOR_RED,
-        COLOR_WHITE,
-        COLOR_WHITE,
-        COLOR_BLACK,
-        COLOR_MAGENTA
-    };
-    memcpy(colors, basic, sizeof(colors));
-    if (background == -1) colors[0] = colors[6] = -1;
-  }
-  for (int i = 0; i < 8; ++i) init_pair((short)(i + 1), colors[i], (short)background);
-  init_pair(TAB, colors[2], colors[8]);
-}
-
-static void restore_theme(void) {
-  for (int i = 0; i < 10; ++i)
-    if (palette_changed[i])
-      init_color((short)(240 + i), saved_palette[i][0], saved_palette[i][1], saved_palette[i][2]);
-}
-
-static int provider_color(const char *name) {
-  return !strcmp(name, "claude") ? CLAUDE : !strcmp(name, "codex") ? CODEX : ANTIGRAVITY;
-}
-
-static void style(int color, int attributes) {
-  if (color_ui && COLORS < 256) attributes &= ~A_BOLD;
-  if (color == TRACK && (!color_ui || COLORS < 256)) attributes |= A_DIM;
-  attrset(attributes | (color_ui ? COLOR_PAIR(color) : 0));
-}
-
-static void put_text(int row, int col, int width, const char *text) {
-  if (width <= 0 || row < 0 || row >= LINES || col < 0 || col >= COLS) return;
-  int limit = width < COLS - col ? width : COLS - col;
-  move(row, col);
-  mbstate_t state = {0};
-  int cells = 0;
-  while (*text && cells < limit) {
-    wchar_t ch;
-    size_t bytes = mbrtowc(&ch, text, MB_CUR_MAX, &state);
-    if (bytes == (size_t)-1 || bytes == (size_t)-2) {
-      memset(&state, 0, sizeof(state));
-      ch = L'?';
-      bytes = 1;
-    } else if (!bytes) break;
-    int n = wcwidth(ch);
-    if (!iswprint(ch) || n < 0 || (n == 0 && cells == 0)) {
-      ch = L'?';
-      n = 1;
-    }
-    if (cells + n > limit) break;
-    wchar_t out[2] = {ch, 0};
-    addwstr(out);
-    cells += n;
-    text += bytes;
-  }
-}
-
-static void safe_print(int row, int width, const char *text) {
-  put_text(row, 0, width - 1, text);
-}
-
-static void at(canvas_t *c, int logical_row, int col, int width, const char *text) {
-  int row = logical_row - c->offset;
-  if (row >= 0 && row < c->height) put_text(row + 4, col, width, text);
-}
-
-static void line(canvas_t *c, const char *format, ...) {
-  char text[2048];
-  va_list args;
-  va_start(args, format);
-  vsnprintf(text, sizeof(text), format, args);
-  va_end(args);
-  at(c, c->line++, 2, c->width - 4, text);
-}
-
 static bool selected(const ai_provider_usage_t *p, int provider) {
   return provider == 0 || strcmp(p->provider, providers[provider]) == 0;
 }
 
-static void cell(canvas_t *c, int row, int x, int width, const char *text) {
-  at(c, row, x, width, text);
+static int choose(const ai_usage_report_t *r, int provider, const ai_provider_usage_t **chosen) {
+  int count = 0;
+  for (int i = 0; i < r->n_providers; ++i)
+    if (selected(&r->providers[i], provider)) chosen[count++] = &r->providers[i];
+  return count;
 }
 
-static void stats_line(canvas_t *c, const char *provider, const char *key, const ai_token_stats_t *s) {
-  int row = c->line++, key_width = c->width >= 135 ? c->width - 94 : c->width - 56;
-  if (key_width > 40) key_width = 40;
-  if (key_width < 10) key_width = 10;
-  bool total = !strcmp(provider, "TOTAL");
-  style(total ? HEADING : provider_color(provider), total ? A_BOLD : A_NORMAL);
-  cell(c, row, 2, 12, provider);
-  style(total ? HEADING : MUTED, total ? A_BOLD : A_NORMAL);
-  cell(c, row, 15, key_width, key);
-  int x = 16 + key_width;
-  char text[32];
-  snprintf(text, sizeof(text), "%7lld", (long long)s->turns);
-  cell(c, row, x, 7, text);
-  x += 9;
-  int64_t compact[] = {ai_token_stats_total(s), s->input_tokens, s->output_tokens + s->reasoning_tokens};
-  int64_t full[] = {
-      s->input_tokens,
-      s->cache_read_tokens,
-      s->cache_write_tokens,
-      s->output_tokens,
-      s->reasoning_tokens,
-      ai_token_stats_total(s)
-  };
-  int count = c->width >= 135 ? 6 : 3;
+static void range_name(int days, char *out, size_t cap) {
+  if (days) snprintf(out, cap, "%d day%s", days, days == 1 ? "" : "s");
+  else snprintf(out, cap, "all time");
+}
+
+/* Row 0: tabs, then the refresh state on the right. Narrow screens shorten the unselected tabs to numbers. */
+static void render_tabs(int width, int view, const ai_usage_report_t *r, bool busy) {
+  int full = 1, shortened = 1;
+  for (int i = 0; i < 4; ++i) {
+    int n = (int)strlen(views[i]) + 4;
+    full += n + 1;
+    shortened += (i == view ? n : 3) + 1;
+  }
+  int x = 1;
+  for (int i = 0; i < 4; ++i) {
+    char text[16];
+    if (full <= width || (i == view && shortened <= width)) snprintf(text, sizeof(text), " %d %s ", i + 1, views[i]);
+    else snprintf(text, sizeof(text), " %d ", i + 1);
+    style(i == view ? TAB : MUTED, i == view && !color_ui ? A_UNDERLINE : A_NORMAL);
+    put_text(0, x, width - x, text);
+    x += (int)strlen(text) + 1;
+  }
+  char state[32] = "Loading...";
+  time_t generated = (time_t)r->generated_at;
+  struct tm tm;
+  if (busy) snprintf(state, sizeof(state), "Refreshing...");
+  else if (r->generated_at && localtime_r(&generated, &tm)) strftime(state, sizeof(state), "Updated %H:%M", &tm);
+  int col = width - 1 - (int)strlen(state);
+  style(MUTED, A_NORMAL);
+  if (col >= x) put_text(0, col, width - col, state);
+}
+
+/* Row 1: what is shown and its totals. Whole parts are dropped when they do not fit. */
+static void render_totals(int width, const ai_usage_report_t *r, int days, int provider) {
+  const char *names[] = {"All providers", "Claude", "Codex", "Antigravity"};
+  char range[64];
+  range_name(r->generated_at ? r->days : days, range, sizeof(range));
+  if (r->generated_at && r->days != days) {
+    char wanted[32];
+    range_name(days, wanted, sizeof(wanted));
+    size_t used = strlen(range);
+    snprintf(range + used, sizeof(range) - used, " (loading %s)", wanted);
+  }
+  const ai_provider_usage_t *chosen[N_PROVIDERS];
+  int count = choose(r, provider, chosen);
+  ai_token_stats_t total = {0};
+  long long sessions = 0;
   for (int i = 0; i < count; ++i) {
-    char value[24];
-    ai_fmt_tokens(c->width >= 135 ? full[i] : compact[i], value, sizeof(value));
-    snprintf(text, sizeof(text), "%9s", value);
-    style(total || i == (count == 3 ? 0 : 5) ? HEADING : MUTED, total ? A_BOLD : A_NORMAL);
-    cell(c, row, x, 9, text);
-    x += 10;
+    ai_token_stats_add(&total, &chosen[i]->totals);
+    sessions += chosen[i]->sessions_count;
   }
-  style(MUTED, A_NORMAL);
-}
-
-static void stats_header(canvas_t *c, const char *key) {
-  int key_width = c->width >= 135 ? c->width - 94 : c->width - 56;
-  if (key_width > 40) key_width = 40;
-  if (key_width < 10) key_width = 10;
-  int row = c->line++;
-  style(HEADING, A_BOLD);
-  cell(c, row, 2, 12, "Provider");
-  cell(c, row, 15, key_width, key);
-  cell(
-      c,
-      row,
-      16 + key_width,
-      c->width,
-      c->width >= 135 ? "  Turns      Input CacheRead   CacheWr    Output Reasoning     Total"
-                      : "  Turns      Total     Input  Out+Reas"
-  );
-  style(MUTED, A_NORMAL);
-  line(c, "");
-}
-
-static void card_border(canvas_t *c, int row, int x, int width, bool top) {
-  const char *left = unicode_ui ? (top ? "╭" : "╰") : "+";
-  const char *right = unicode_ui ? (top ? "╮" : "╯") : "+";
-  cell(c, row, x, 1, left);
-  for (int j = 1; j < width - 1; ++j) cell(c, row, x + j, 1, unicode_ui ? "─" : "-");
-  cell(c, row, x + width - 1, 1, right);
-}
-
-static void card_text(canvas_t *c, int row, int x, int width, const char *format, ...) {
-  char text[512];
-  va_list args;
-  va_start(args, format);
-  vsnprintf(text, sizeof(text), format, args);
-  va_end(args);
-  cell(c, row, x + 2, width - 4, text);
-}
-
-static void quota_card(
-    canvas_t *c, const ai_provider_usage_t *p, int row, int x, int width, int height, double now
-) {
-  int accent = provider_color(p->provider);
-  style(TRACK, A_NORMAL);
-  card_border(c, row, x, width, true);
-  for (int j = 1; j < height - 1; ++j) {
-    cell(c, row + j, x, 1, unicode_ui ? "│" : "|");
-    cell(c, row + j, x + width - 1, 1, unicode_ui ? "│" : "|");
+  char tokens[32], turns[32], session_count[32];
+  ai_fmt_tokens(ai_token_stats_total(&total), tokens, sizeof(tokens));
+  snprintf(turns, sizeof(turns), "%lld", (long long)total.turns);
+  snprintf(session_count, sizeof(session_count), "%lld", sessions);
+  const char *parts[][2] = {
+      {"", names[provider]},
+      {"", range},
+      {tokens, " tokens"},
+      {turns, total.turns == 1 ? " turn" : " turns"},
+      {session_count, sessions == 1 ? " session" : " sessions"},
+  };
+  int x = 1;
+  for (int i = 0; i < (r->generated_at ? 5 : 2); ++i) {
+    int number_width = (int)strlen(parts[i][0]), word_width = (int)strlen(parts[i][1]);
+    if (x + (i ? 3 : 0) + number_width + word_width > width - 1) break;
+    style(MUTED, A_NORMAL);
+    if (i) {
+      put_text(1, x, 3, unicode_ui ? " · " : " - ");
+      x += 3;
+    }
+    style(HEADING, A_BOLD);
+    put_text(1, x, number_width, parts[i][0]);
+    x += number_width;
+    style(MUTED, A_NORMAL);
+    put_text(1, x, word_width, parts[i][1]);
+    x += word_width;
   }
-  card_border(c, row + height - 1, x, width, false);
-  char tokens[32];
-  ai_fmt_tokens(ai_token_stats_total(&p->totals), tokens, sizeof(tokens));
-  style(accent, A_BOLD);
-  card_text(c, row + 1, x, width, "%s  %s tokens / %d sessions", p->provider, tokens, p->sessions_count);
-  bool local = p->n_quotas > 0 && p->quotas[0].is_token_window;
-  const char *dot = unicode_ui ? " · " : " - ";
-  int y = row + 2;
-  style(MUTED, A_NORMAL);
-  if (!p->n_quotas) {
-    card_text(c, y++, x, width, "No quota reading");
-    card_text(c, y, x, width, "%s", p->quota_note[0] ? p->quota_note : "unavailable");
+}
+
+/* Word-wraps `text` at column `x`; counts one column per UTF-8 character. */
+static void wrapped(canvas_t *c, int x, const char *text) {
+  int width = c->width - 2 - x;
+  while (*text) {
+    int bytes = 0, cells = 0, space = 0;
+    while (text[bytes] && cells < width) {
+      if (text[bytes] == ' ') space = bytes;
+      ++bytes;
+      while ((text[bytes] & 0xc0) == 0x80) ++bytes;
+      ++cells;
+    }
+    if (text[bytes] && text[bytes] != ' ' && space) bytes = space;
+    char part[256];
+    snprintf(part, sizeof(part), "%.*s", bytes, text);
+    cell(c, c->line++, x, width, part);
+    text += bytes;
+    while (*text == ' ') ++text;
   }
-  /* Two lines per quota: label, percent and bar; then reset, projection and source. */
-  for (int i = 0; i < p->n_quotas; ++i) {
-    const ai_quota_window_t *q = &p->quotas[i];
-    char reset[64] = "unknown", projection[64] = "-";
-    if (q->has_reset) ai_fmt_duration(q->reset_epoch - now, reset, sizeof(reset));
-    bool token_window = local || q->is_token_window;
-    const char *source = token_window       ? "local logs"
-                         : q->from_history  ? "saved history"
-                         : p->quota_note[0] ? p->quota_note
-                                            : "provider reading";
-    double projected = 0, elapsed = 0;
-    bool expired = q->has_reset && q->reset_epoch <= now;
-    bool has_projection =
-        !expired && (!q->from_history || q->has_updated) &&
-        ai_quota_projected_pct(q, q->has_updated ? fmin(q->updated_epoch, now) : now, &projected);
-    if (token_window) {
-      int64_t projected_tokens;
-      ai_quota_window_t copy = *q;
-      copy.is_token_window = true;
-      ai_fmt_tokens(q->window_tokens, tokens, sizeof(tokens));
-      if (ai_quota_projected_tokens(&copy, now, &projected_tokens))
-        ai_fmt_tokens(projected_tokens, projection, sizeof(projection));
-      style(HEADING, A_NORMAL);
-      card_text(c, y++, x, width, "%s  %s tokens / %lld turns", q->label, tokens, (long long)q->window_turns);
-      style(MUTED, A_NORMAL);
-      card_text(c, y++, x, width, "  reset %s%sproj %s%s%s", reset, dot, projection, dot, source);
+}
+
+static int render_help(canvas_t *c) {
+  const char *rows[][2] = {
+      {NULL, "Keys"},
+      {"1-4", "Overview, Models, Daily, Sessions"},
+      {"Tab, arrows", "next view (Left arrow: previous)"},
+      {"p", "next provider"},
+      {"d", "next time range: 1 day, 7 days, 30 days, all time"},
+      {"r", "refresh quotas and usage"},
+      {"j k, PgUp/Dn", "scroll (also Up, Down, Home, End)"},
+      {"? or Esc", "close this help"},
+      {"q", "quit"},
+      {NULL, ""},
+      {NULL, "Reading a card"},
+      {"bar", "share of the limit used"},
+      {unicode_ui ? "│ on the bar" : "| on the bar",
+       "time passed in the window. Bar past the mark: you use it faster than the window refills."},
+      {"~36% at reset", "where you end up at the current pace"},
+      {"runs out in 48m", "the limit is reached before the reset"},
+      {"read 2d ago", "the last known value; Codex only reports quota while it is used"},
+      {NULL, ""},
+      {NULL, "AI Usage v" AI_USAGE_VERSION},
+  };
+  bool narrow = c->width < 44; /* no room for two columns: description under its key */
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+    const char *key = rows[i][0];
+    if (!key) {
+      style(HEADING, A_BOLD);
+      if (*rows[i][1]) wrapped(c, 2, rows[i][1]);
+      else ++c->line;
       continue;
     }
     style(HEADING, A_NORMAL);
-    card_text(c, y, x, width, "%-13s %5.1f%%", q->label, q->used_pct);
-    int bar_x = x + 23, bar_width = width - 25;
-    double fill = isfinite(q->used_pct) ? fmax(0, fmin(100, q->used_pct)) * bar_width / 100 : 0;
-    bool has_elapsed = ai_quota_elapsed_pct(q, now, &elapsed) && isfinite(elapsed);
-    int marker = has_elapsed ? (int)(fmax(0, fmin(100, elapsed)) * (bar_width - 1) / 100) : -1;
-    const char *blocks[] = {" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"};
-    for (int j = 0; j < bar_width; ++j) {
-      int fraction = (int)lround(fmax(0, fmin(1, fill - j)) * 8);
-      style(j == marker ? MUTED : fraction ? (q->used_pct >= 90 ? WARNING : accent) : TRACK, A_NORMAL);
-      cell(
-          c,
-          y,
-          bar_x + j,
-          1,
-          j == marker  ? (unicode_ui ? "│" : "|")
-          : unicode_ui ? (fraction ? blocks[fraction] : "─")
-                       : (fraction ? "#" : ".")
-      );
-    }
-    ++y;
-    if (has_projection) snprintf(projection, sizeof(projection), "%.0f%%", projected);
-    style(has_projection && projected > 100 ? DANGER : MUTED, A_NORMAL);
-    const char *suffix = q->from_history ? " (last recorded)"
-                         : q->is_stale   ? " (cached)"
-                                         : "";
-    card_text(
-        c,
-        y++,
-        x,
-        width,
-        "  reset %s%sproj %s%s%s%s",
-        expired ? "awaiting update" : reset,
-        dot,
-        projection,
-        dot,
-        source,
-        suffix
-    );
+    cell(c, c->line, 2, narrow ? c->width - 4 : 16, key);
+    if (narrow) ++c->line;
+    style(MUTED, A_NORMAL);
+    wrapped(c, narrow ? 4 : 19, rows[i][1]);
   }
-  style(MUTED, A_NORMAL);
+  return c->line;
+}
+
+/* Last row: keys on the left, scroll position (or the version) on the right. */
+static void render_footer(int row, int width, int offset, int visible, int count) {
+  char right[64] = "";
+  int right_width = 0;
+  bool scrolls = count > visible;
+  if (scrolls) {
+    bool above = offset > 0, below = offset + visible < count;
+    snprintf(
+        right,
+        sizeof(right),
+        "%d-%d of %d%s%s",
+        offset + 1,
+        below ? offset + visible : count,
+        count,
+        !above ? "" : unicode_ui ? " ↑" : " ^",
+        !below ? "" : unicode_ui ? " ↓" : " v"
+    );
+    right_width = (int)strlen(right) - (unicode_ui ? 2 * (above + below) : 0);
+  }
+  const char *keys = "1-4 view  p provider  d days  r refresh  ? help  q quit";
+  if (1 + (int)strlen(keys) + (scrolls ? 2 + right_width : 0) + 1 > width) keys = "? help  q quit";
+  if (!scrolls) {
+    snprintf(right, sizeof(right), "AI Usage v%s", AI_USAGE_VERSION);
+    right_width = (int)strlen(right);
+  }
+  style(MUTED, A_DIM);
+  put_text(row, 1, width - 2, keys);
+  int col = width - 1 - right_width;
+  if (col >= 1 + (int)strlen(keys) + 2) put_text(row, col, right_width, right);
 }
 
 static int render_body(canvas_t *c, const ai_usage_report_t *r, int view, int provider) {
   style(MUTED, A_NORMAL);
   if (!r->generated_at) {
-    line(c, "Loading usage... Navigation remains available.");
+    line(c, "Loading usage...");
     return c->line;
   }
-  int rows = 0, sessions = 0, count = 0;
-  ai_token_stats_t total = {0};
-  const ai_provider_usage_t *chosen[4];
-  for (int i = 0; i < r->n_providers; ++i)
-    if (selected(&r->providers[i], provider)) {
-      chosen[count++] = &r->providers[i];
-      ai_token_stats_add(&total, &r->providers[i].totals);
-      sessions += r->providers[i].sessions_count;
-    }
-  if (view == 0) {
-    char tokens[32];
-    ai_fmt_tokens(ai_token_stats_total(&total), tokens, sizeof(tokens));
-    style(HEADING, A_BOLD);
-    line(c, "%s TOKENS     %lld TURNS     %d SESSIONS", tokens, (long long)total.turns, sessions);
-    style(MUTED, A_NORMAL);
-    line(c, "Quota fill shows usage; vertical marker shows elapsed time. Projection estimates pace.");
-    line(c, "");
-    int columns = c->width >= 120 && count > 1 ? count : 1;
-    int width = (c->width - 4 - (columns - 1) * 2) / columns;
-    for (int i = 0; i < count;) {
-      int n = count - i < columns ? count - i : columns;
-      int card_height = 5;
-      for (int j = 0; j < n; ++j) {
-        int h = 3 + chosen[i + j]->n_quotas * 2;
-        if (h > card_height) card_height = h;
-      }
-      for (int j = 0; j < n; ++j)
-        quota_card(c, chosen[i + j], c->line, 2 + j * (width + 2), width, card_height, time(NULL));
-      c->line += card_height + 1;
-      i += n;
-    }
-    style(HEADING, A_BOLD);
-    line(c, "USAGE BREAKDOWN");
-    stats_header(c, "Sessions");
-  } else if (view == 1 || view == 2) stats_header(c, view == 1 ? "Model" : "Date");
-  else {
-    style(HEADING, A_BOLD);
-    line(
-        c, "%-16s %-12s %9s %7s %-24s %s", "Updated", "Provider", "Total", "Turns", "Model", "Session / CWD"
-    );
-    line(c, "");
-  }
-  memset(&total, 0, sizeof(total));
-  for (int i = 0; i < count; ++i) {
-    const ai_provider_usage_t *p = chosen[i];
-    if (view == 0) {
-      char label[32];
-      snprintf(label, sizeof(label), "%d", p->sessions_count);
-      stats_line(c, p->provider, label, &p->totals);
-      ai_token_stats_add(&total, &p->totals);
-      ++rows;
-    } else if (view == 1 || view == 2) {
-      const ai_keyed_stats_t *items = view == 1 ? p->by_model : p->by_day;
-      int n = view == 1 ? p->n_models : p->n_days;
-      for (int j = 0; j < n; ++j) {
-        stats_line(c, p->provider, items[j].key, &items[j].stats);
-        ai_token_stats_add(&total, &items[j].stats);
-        ++rows;
-      }
-    } else
-      for (int j = 0; j < p->n_sessions; ++j) {
-        const ai_session_info_t *s = &p->sessions[j];
-        char timestamp[32] = "unknown", tokens[32], value[32];
-        time_t epoch = (time_t)s->updated_epoch;
-        struct tm tm;
-        if (localtime_r(&epoch, &tm)) strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M", &tm);
-        ai_fmt_tokens(s->total_tokens, tokens, sizeof(tokens));
-        int row = c->line++;
-        style(MUTED, A_NORMAL);
-        cell(c, row, 2, 16, timestamp);
-        style(provider_color(p->provider), A_NORMAL);
-        cell(c, row, 19, 12, p->provider);
-        style(HEADING, A_NORMAL);
-        snprintf(value, sizeof(value), "%9s", tokens);
-        cell(c, row, 32, 9, value);
-        snprintf(value, sizeof(value), "%7lld", (long long)s->turns);
-        cell(c, row, 42, 7, value);
-        style(MUTED, A_NORMAL);
-        int model_width = c->width >= 120 ? 24 : 16;
-        cell(c, row, 50, model_width, s->model);
-        cell(
-            c,
-            row,
-            51 + model_width,
-            c->width - 53 - model_width,
-            s->title[0] ? s->title
-            : s->cwd[0] ? s->cwd
-                        : s->session_id
-        );
-        ++rows;
-      }
-  }
-  style(MUTED, A_NORMAL);
-  if (!rows) line(c, "No usage recorded for this provider and time range.");
-  else if (view != 3) {
-    line(c, "");
-    stats_line(c, "TOTAL", "", &total);
-  }
+  const ai_provider_usage_t *chosen[N_PROVIDERS];
+  int count = choose(r, provider, chosen);
+  if (view == VIEW_OVERVIEW) render_overview(c, chosen, count);
+  else render_table(c, chosen, count, view);
   return c->line;
 }
 
@@ -539,8 +329,8 @@ static void usage(FILE *out) {
       "Usage: ai-usage-tui [--days N | --all] [--provider all|claude|codex|antigravity] [--config PATH]\n"
       "                    [--refresh SECONDS] [--help]\n"
       "Defaults: 7 days, all providers, refresh every 60 seconds (0 disables).\n"
-      "Keys: 1-4/Tab views, j/k/arrows scroll, PgUp/PgDn/Home/End,\n"
-      "      p provider, d days (1/7/30/all), r refresh, q quit.\n"
+      "Keys: 1-4/Tab/Left/Right views, j/k/Up/Down scroll, PgUp/PgDn/Home/End,\n"
+      "      p provider, d days (1/7/30/all), r refresh, ? help (Esc closes), q quit.\n"
   );
 }
 
@@ -586,7 +376,6 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (days < 0) days = cfg.days;
-  const int provider_bits[] = {0, AI_PROVIDER_CLAUDE, AI_PROVIDER_CODEX, AI_PROVIDER_ANTIGRAVITY};
   collect_mask = cfg.mask | provider_bits[provider];
   if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
     fprintf(
@@ -660,10 +449,11 @@ int main(int argc, char **argv) {
   noecho();
   keypad(stdscr, TRUE);
   curs_set(0);
+  set_escdelay(25);
   timeout(0);
   ai_usage_report_t report = {0};
-  int view = 0, offset = 0;
-  bool quit = false;
+  int view = 0, offset = 0, help_offset = 0;
+  bool quit = false, help = false;
   time_t last_request = time(NULL);
   request_collect(&collector, days, QUOTA_IF_EXPIRED);
   while (!quit && !interrupted) {
@@ -688,57 +478,16 @@ int main(int argc, char **argv) {
     if (height < 7 || width < 20) {
       safe_print(0, width, "Resize terminal (20x7 min)");
     } else {
-      char text[512], range[32], timestamp[32] = "pending";
-      if (days) snprintf(range, sizeof(range), "%d days", days);
-      else snprintf(range, sizeof(range), "all time");
-      time_t generated = (time_t)report.generated_at;
-      struct tm tm;
-      if (report.generated_at && localtime_r(&generated, &tm))
-        strftime(timestamp, sizeof(timestamp), "%H:%M:%S", &tm);
-      style(HEADING, A_BOLD);
-      safe_print(0, width, "  AI USAGE  /  Your coding activity");
-      int tab_x = 2;
-      for (int i = 0; i < 4; ++i) {
-        snprintf(text, sizeof(text), " %d %s ", i + 1, views[i]);
-        style(i == view ? TAB : MUTED, i == view && !color_ui ? A_UNDERLINE : A_NORMAL);
-        put_text(1, tab_x, width - tab_x - 1, text);
-        tab_x += (int)strlen(text) + 1;
-      }
-      style(MUTED, A_NORMAL);
-      snprintf(
-          text,
-          sizeof(text),
-          "  Provider: %s   Range: %s   Updated: %s%s%s",
-          providers[provider],
-          range,
-          timestamp,
-          busy ? "   Refreshing..." : "",
-          report.generated_at && report.days != days ? " (showing previous range)" : ""
-      );
-      safe_print(2, width, text);
-      canvas_t canvas = {.offset = offset, .height = height - 5, .width = width};
-      int count = render_body(&canvas, &report, view, provider);
+      canvas_t canvas = {.offset = help ? help_offset : offset, .height = height - BODY_TOP - 1, .width = width};
+      int count = help ? render_help(&canvas) : render_body(&canvas, &report, view, provider);
       int max_offset = count > canvas.height ? count - canvas.height : 0;
-      if (offset > max_offset) {
-        offset = max_offset;
+      if (canvas.offset > max_offset) {
+        *(help ? &help_offset : &offset) = max_offset;
         continue;
       }
-      snprintf(
-          text,
-          sizeof(text),
-          "p provider  d days  r refresh  j/k scroll  PgUp/PgDn Home/End  q quit | rows %d-%d/%d",
-          count ? offset + 1 : 0,
-          count < offset + canvas.height ? count : offset + canvas.height,
-          count
-      );
-      const char *tag = "AI Usage v" AI_USAGE_VERSION;
-      int gap = width - 1 - (int)strlen(text) - (int)strlen(tag);
-      if (gap >= 2) {
-        size_t used = strlen(text);
-        snprintf(text + used, sizeof(text) - used, "%*s%s", gap, "", tag);
-      }
-      style(MUTED, A_DIM);
-      safe_print(height - 1, width, text);
+      render_tabs(width, view, &report, busy);
+      render_totals(width, &report, days, provider);
+      render_footer(height - 1, width, canvas.offset, canvas.height, count);
       style(MUTED, A_NORMAL);
     }
     refresh();
@@ -762,16 +511,24 @@ int main(int argc, char **argv) {
     } else if (!interrupted) {
       key = getch();
     }
-    int page = height > 5 ? height - 5 : 1;
+    int page = height > BODY_TOP + 1 ? height - BODY_TOP - 1 : 1;
+    int *scroll = help ? &help_offset : &offset;
     if (key == 'q') quit = true;
+    else if (key == '?') {
+      help = !help;
+      help_offset = 0;
+    } else if (key == 27) help = false;
     else if (key >= '1' && key <= '4') {
       view = key - '1';
       offset = 0;
-    } else if (key == '\t') {
-      view = (view + 1) % 4;
+      help = false;
+    } else if (key == '\t' || key == KEY_RIGHT || key == KEY_LEFT) {
+      view = (view + (key == KEY_LEFT ? 3 : 1)) % 4;
       offset = 0;
+      help = false;
     } else if (key == 'p') {
-      provider = (provider + 1) % N_PROVIDERS;
+      do provider = (provider + 1) % N_PROVIDERS;
+      while (provider && !(collect_mask & provider_bits[provider]));
       offset = 0;
     } else if (key == 'd') {
       days = days == 1 ? 7 : days == 7 ? 30 : days == 30 ? 0 : 1;
@@ -781,14 +538,14 @@ int main(int argc, char **argv) {
       request_collect(&collector, days, QUOTA_FORCE);
       last_request = now;
     } else if (key == 'j' || key == KEY_DOWN) {
-      if (offset < INT_MAX) ++offset;
+      if (*scroll < INT_MAX) ++*scroll;
     } else if (key == 'k' || key == KEY_UP) {
-      if (offset) --offset;
+      if (*scroll) --*scroll;
     } else if (key == KEY_NPAGE) {
-      if (offset < INT_MAX - page) offset += page;
-    } else if (key == KEY_PPAGE) offset = offset > page ? offset - page : 0;
-    else if (key == KEY_HOME) offset = 0;
-    else if (key == KEY_END) offset = INT_MAX;
+      if (*scroll < INT_MAX - page) *scroll += page;
+    } else if (key == KEY_PPAGE) *scroll = *scroll > page ? *scroll - page : 0;
+    else if (key == KEY_HOME) *scroll = 0;
+    else if (key == KEY_END) *scroll = INT_MAX;
   }
   if (color_ui) restore_theme();
   endwin();
