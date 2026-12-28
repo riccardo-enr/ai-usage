@@ -117,18 +117,18 @@ the terminal is restored before waiting for any running collection to finish.
   new quota snapshot.
 
 `ai-usage --refresh-quotas` fetches the Claude and Antigravity quotas into the
-cache, whatever its age, and prints no report. A systemd user timer can run it
-every 4 minutes so the dashboards open with cached quotas and no wait.
+cache, whatever its age, and prints no report. A failed fetch keeps the old cache,
+and the command names the provider on stderr and exits 1.
+
+A systemd user timer can refresh the Antigravity quota every 4 minutes, because
+`agy` takes about 2 s. Claude's quota is fetched when a dashboard opens: it takes
+about 0.2 s, and its API rejects frequent requests (HTTP 429).
 `pixi run install` copies the units; enable the timer once with:
 
 ```sh
 systemctl --user daemon-reload
 systemctl --user enable --now ai-usage-quota.timer
 ```
-
-The Claude usage API rate limits frequent requests (HTTP 429), and whether it
-accepts one every 4 minutes is not yet verified. A failed fetch keeps the old
-cache, and the command names the provider on stderr and exits 1.
 
 The pace estimate extrapolates the average usage rate in the current quota
 window. A projection over 100% means that pace would exhaust quota before reset.

@@ -1,7 +1,8 @@
 [Unit]
-Description=Refresh the AI Usage quota caches
+Description=Refresh the AI Usage Antigravity quota cache
 
 [Service]
 Type=oneshot
-ExecStart="@AI_USAGE_CLI@" --refresh-quotas
+# Antigravity only: agy takes about 2 s. Claude takes about 0.2 s and its API rate limits, so it is fetched on open.
+ExecStart="@AI_USAGE_CLI@" --provider antigravity --refresh-quotas
 TimeoutStartSec=60

@@ -471,7 +471,7 @@ static sqlite3 *open_sqlite_ro(const char *path) {
 /* Anthropic's OAuth usage endpoint (what Claude Code's /usage shows). The raw reply is cached on disk so the
  * CLI, TUI and GTK share one request per CLAUDE_USAGE_TTL seconds. */
 #define CLAUDE_USAGE_URL "https://api.anthropic.com/api/oauth/usage"
-#define CLAUDE_USAGE_TTL 300 /* longer than the 4 min period of ai-usage-quota.timer */
+#define CLAUDE_USAGE_TTL 300
 
 static char *slurp(const char *path) {
   FILE *f = fopen(path, "rb");
