@@ -58,6 +58,11 @@ add_test(NAME install_relative_prefix COMMAND sh -c "\
     grep -q '^ExecStart=\"/' out/share/systemd/user/ai-usage-quota.service && \
     grep -q '^Exec=\"/' out/share/applications/com.riccardo.AiUsage.desktop"
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+    add_test(NAME update_command COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/test_update.py
+        ${CMAKE_SOURCE_DIR} $<TARGET_FILE:ai-usage>)
+endif()
 find_program(CXX_COMPILER NAMES c++ g++ clang++)
 if(CXX_COMPILER)
     add_test(NAME header_is_cxx_compatible COMMAND ${CXX_COMPILER} -std=c++17 -x c++ -fsyntax-only

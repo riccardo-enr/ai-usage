@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "ai_usage/config.h"
 #include "ai_usage/core.h"
 
@@ -6,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static void ascii_bar(double used_pct, bool has_el, double elapsed_pct, int width, char *out, size_t cap) {
   if (cap < (size_t)(width + 3)) return;
@@ -255,7 +257,34 @@ static void render_report(
   }
 }
 
+/* Runs the latest install.sh for the prefix this binary is installed in. Returns only on failure. */
+static int update(void) {
+  char exe[4096];
+  static const char suffix[] = "/bin/ai-usage";
+  const size_t suffix_len = sizeof(suffix) - 1;
+  ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (len > 0) exe[len] = '\0';
+  if (len <= (ssize_t)suffix_len || strcmp(exe + len - suffix_len, suffix) != 0) {
+    fprintf(stderr, "ai-usage: update works only for an installed ai-usage (PREFIX/bin/ai-usage)\n");
+    return 1;
+  }
+  exe[len - (ssize_t)suffix_len] = '\0';
+  if (setenv("AI_USAGE_PREFIX", exe, 1) != 0) return 1;
+  /* Download first: in `curl | sh`, a failed download would look like success. */
+  execlp(
+      "sh",
+      "sh",
+      "-c",
+      "script=$(curl -fsSL https://raw.githubusercontent.com/riccardo-enr/ai-usage/main/install.sh) || {"
+      " echo 'ai-usage: could not download the installer' >&2; exit 1; }; exec sh -c \"$script\"",
+      (char *)NULL
+  );
+  perror("ai-usage: sh");
+  return 1;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 2 && strcmp(argv[1], "update") == 0) return update();
   int days = -1;
   const char *config_path = NULL;
   bool all = false;
@@ -293,7 +322,8 @@ int main(int argc, char **argv) {
       }
     } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
       printf("Usage: ai-usage [--days N] [--all] [--provider claude|codex|antigravity] [--config PATH] "
-             "[--models] [--daily] [--sessions] [--json] [--refresh-quotas]\n");
+             "[--models] [--daily] [--sessions] [--json] [--refresh-quotas]\n"
+             "       ai-usage update    install the latest version\n");
       return 0;
     }
   }

@@ -17,6 +17,19 @@ Quota windows, reset times, and today's tokens in the dark theme.
 
 Token composition, daily usage, and expanded provider details in the light theme.
 
+## Install and update
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/riccardo-enr/ai-usage/main/install.sh | sh
+```
+
+The script builds the latest `main` and installs the terminal and GTK dashboards,
+the CLI, and the timer units under `~/.local`. It lists any missing build
+requirement and changes nothing until the build succeeds. Set `AI_USAGE_PREFIX`
+for another destination.
+
+To update everything to the latest version, run `ai-usage update`.
+
 ## Build and run
 
 Install Pixi and the following system dependencies. Package names vary by
