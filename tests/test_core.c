@@ -260,6 +260,23 @@ int main(void) {
   if (orig_path) CHECK(setenv("PATH", orig_path, 1) == 0);
   free(orig_path);
 
+  /* Antigravity stores the workspace as a JSON list of file URIs; the session shows a plain path. */
+  sqlite3 *summaries = NULL;
+  snprintf(pbuf, sizeof(pbuf), "%s/antigravity-cli/conversation_summaries.db", gdir);
+  CHECK(sqlite3_open(pbuf, &summaries) == SQLITE_OK);
+  CHECK(sqlite3_exec(
+            summaries,
+            "CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, workspace_uris TEXT);"
+            "INSERT INTO conversation_summaries VALUES('g-1', '', '[\"file:///work/my%20app\",\"file:///other\"]');",
+            NULL,
+            NULL,
+            NULL
+        ) == SQLITE_OK);
+  sqlite3_close(summaries);
+  ai_usage_collect_ex(&rep, 0, AI_PROVIDER_ANTIGRAVITY, AI_COLLECT_CACHE_ONLY, now_override, adir, xdir, gdir);
+  CHECK(rep.providers[0].n_sessions == 1 && !strcmp(rep.providers[0].sessions[0].cwd, "/work/my app"));
+  ai_usage_report_free(&rep);
+
   /* A cache replaced while it is read: the old quota must keep its old age. */
   char fresh_path[600];
   snprintf(fresh_path, sizeof(fresh_path), "%s/fresh.json", root);

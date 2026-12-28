@@ -1627,6 +1627,20 @@ typedef struct {
   char cwd[512];
 } agy_summary_t;
 
+/* First folder of a list like ["file:///home/me/my%20code"], as a plain path. */
+static void workspace_path(const char *uris, char *out, size_t cap) {
+  jspan_t list = {uris, uris + strlen(uris)}, first;
+  const char *cursor = NULL;
+  char uri[512];
+  snprintf(out, cap, "%s", uris);
+  if (!jarray_next(list, &cursor, &first) || first.end - first.p < 2 || *first.p != '"') return;
+  jspan_unquote(first, uri, sizeof(uri));
+  const char *path = !strncmp(uri, "file://", 7) ? uri + 7 : uri;
+  char *decoded = curl_easy_unescape(NULL, path, 0, NULL);
+  snprintf(out, cap, "%s", decoded ? decoded : path);
+  curl_free(decoded);
+}
+
 /* Titles and workspaces per conversation id from the CLI and IDE summary databases. */
 static agy_summary_t *agy_summaries(const char *base_dir, int *n_out) {
   agy_summary_t *sums = NULL;
@@ -1657,7 +1671,7 @@ static agy_summary_t *agy_summaries(const char *base_dir, int *n_out) {
         }
         snprintf(sums[n].cid, sizeof(sums[n].cid), "%s", cid);
         snprintf(sums[n].title, sizeof(sums[n].title), "%s", title ? title : "");
-        snprintf(sums[n].cwd, sizeof(sums[n].cwd), "%s", ws ? ws : "");
+        workspace_path(ws ? ws : "", sums[n].cwd, sizeof(sums[n].cwd));
         ++n;
       }
       sqlite3_finalize(stmt);
