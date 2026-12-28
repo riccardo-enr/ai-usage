@@ -1,0 +1,7 @@
+[Unit]
+Description=Refresh the AI Usage quota caches
+
+[Service]
+Type=oneshot
+ExecStart="@AI_USAGE_CLI@" --refresh-quotas
+TimeoutStartSec=60

@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the AI Usage quota caches every 4 minutes
+
+[Timer]
+# Shorter than the 5 min cache lifetime (CLAUDE_USAGE_TTL, AGY_USAGE_TTL in src/core.c).
+OnCalendar=*:0/4
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

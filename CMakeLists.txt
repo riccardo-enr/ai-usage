@@ -67,7 +67,15 @@ set(desktop_install_code [=[
         "@CMAKE_CURRENT_BINARY_DIR@/com.riccardo.AiUsage.desktop"
         @ONLY
     )
+    set(AI_USAGE_CLI "${CMAKE_INSTALL_PREFIX}/bin/ai-usage")
+    configure_file(
+        "@CMAKE_CURRENT_SOURCE_DIR@/assets/ai-usage-quota.service.in"
+        "@CMAKE_CURRENT_BINARY_DIR@/ai-usage-quota.service"
+        @ONLY
+    )
 ]=])
 string(CONFIGURE "${desktop_install_code}" desktop_install_code @ONLY)
 install(CODE "${desktop_install_code}")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/com.riccardo.AiUsage.desktop" DESTINATION share/applications)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ai-usage-quota.service" assets/ai-usage-quota.timer
+    DESTINATION share/systemd/user)
