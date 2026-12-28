@@ -1,11 +1,20 @@
+#define _POSIX_C_SOURCE 200809L
 #include "ai_usage/core.h"
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+
+static double monotonic_seconds(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 #define CHECK(cond)                                                                                          \
   do {                                                                                                       \
@@ -177,10 +186,121 @@ int main(void) {
   CHECK(rep.providers[0].quotas[1].used_pct == 16.0 && !rep.providers[0].quotas[1].has_reset);
   CHECK(!strcmp(rep.providers[0].quotas[2].label, "7d Fable") && rep.providers[0].quotas[2].used_pct == 5.0);
   CHECK(rep.providers[0].quotas[2].has_reset);
+  CHECK(!rep.providers[0].quotas[0].is_stale);
+  ai_usage_report_free(&rep);
+
+  /* Non-blocking cache-only speed test: expired caches + 10s sleeping stub agy must complete in < 200ms. */
+  char bindir[256];
+  snprintf(bindir, sizeof(bindir), "%.200s/bin", root);
+  CHECK(mkdir(bindir, 0700) == 0);
+  snprintf(pbuf, sizeof(pbuf), "%s/agy", bindir);
+  CHECK(write_text(pbuf, "#!/bin/sh\nexec sleep 10\n") == 0);
+  CHECK(chmod(pbuf, 0755) == 0);
+  const char *orig_path = getenv("PATH");
+  char new_path[2048];
+  snprintf(new_path, sizeof(new_path), "%s:%s", bindir, orig_path ? orig_path : "");
+  CHECK(setenv("PATH", new_path, 1) == 0);
+
+  struct timespec old_times[2] = {
+      {.tv_sec = time(NULL) - 3600, .tv_nsec = 0},
+      {.tv_sec = time(NULL) - 3600, .tv_nsec = 0},
+  };
+  snprintf(pbuf, sizeof(pbuf), "%s/ai-usage/agy-usage.json", cache);
+  CHECK(utimensat(AT_FDCWD, pbuf, old_times, 0) == 0);
+  snprintf(pbuf, sizeof(pbuf), "%s/ai-usage/claude-usage.json", cache);
+  CHECK(utimensat(AT_FDCWD, pbuf, old_times, 0) == 0);
+
+  double t0 = monotonic_seconds();
+  ai_usage_collect_ex(&rep, 0, AI_PROVIDER_ALL, AI_COLLECT_CACHE_ONLY, now_override, adir, xdir, gdir);
+  double cache_only_sec = monotonic_seconds() - t0;
+  if (cache_only_sec > 0.20) {
+    fprintf(stderr, "Cache-only collection too slow: %.3fs (limit 0.200s)\n", cache_only_sec);
+    return 1;
+  }
+  CHECK(rep.n_providers == 3);
+  CHECK(rep.providers[0].n_quotas == 3 && rep.providers[0].quotas[0].is_stale);
+  CHECK(rep.providers[2].n_quotas == 4 && rep.providers[2].quotas[0].is_stale);
+  ai_usage_report_free(&rep);
+  if (orig_path) CHECK(setenv("PATH", orig_path, 1) == 0);
+
+  /* Claude SQLite log cache correctness, cutoff filtering, invalidation, and warm speed (< 50ms on ~8MB). */
+  char bigdir[256];
+  snprintf(bigdir, sizeof(bigdir), "%.200s/bigclaude", root);
+  snprintf(cmd, sizeof(cmd), "mkdir -p '%.200s/projects/big'", bigdir);
+  CHECK(system(cmd) == 0);
+  snprintf(pbuf, sizeof(pbuf), "%s/projects/big/sess.jsonl", bigdir);
+  FILE *bf = fopen(pbuf, "w");
+  CHECK(bf != NULL);
+  char filler[1025];
+  memset(filler, 'x', 1024);
+  filler[1024] = '\0';
+  for (int i = 0; i < 8000; ++i) {
+    fprintf(bf, "{\"type\":\"user\",\"content\":\"%s\"}\n", filler);
+    if (i < 100) {
+      fprintf(
+          bf,
+          "{\"type\":\"assistant\",\"timestamp\":\"2026-11-01T10:00:00Z\",\"sessionId\":\"big-s\","
+          "\"cwd\":\"/tmp/big\",\"message\":{\"id\":\"m_old_%d\",\"model\":\"claude-opus-4-6\","
+          "\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":20,\"output_tokens\":5}}}\n",
+          i
+      );
+    } else if (i < 200) {
+      fprintf(
+          bf,
+          "{\"type\":\"assistant\",\"timestamp\":\"2026-11-08T09:00:00Z\",\"sessionId\":\"big-s\","
+          "\"cwd\":\"/tmp/big\",\"message\":{\"id\":\"m_new_%d\",\"model\":\"claude-opus-4-6\","
+          "\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":20,\"output_tokens\":5}}}\n",
+          i
+      );
+    }
+  }
+  CHECK(fclose(bf) == 0);
+
+  /* First pass warms log-cache.sqlite. */
+  ai_usage_collect_ex(&rep, 0, AI_PROVIDER_CLAUDE, AI_COLLECT_CACHE_ONLY, now_override, bigdir, xdir, gdir);
+  CHECK(rep.providers[0].totals.turns == 200);
+  CHECK(ai_token_stats_total(&rep.providers[0].totals) == 200 * 35);
+  ai_usage_report_free(&rep);
+
+  /* Second pass must hit SQLite cache and complete in < 50ms. */
+  t0 = monotonic_seconds();
+  ai_usage_collect_ex(&rep, 0, AI_PROVIDER_CLAUDE, AI_COLLECT_CACHE_ONLY, now_override, bigdir, xdir, gdir);
+  double warm_sec = monotonic_seconds() - t0;
+  if (warm_sec > 0.05) {
+    fprintf(stderr, "Warm cached Claude log scan too slow: %.3fs (limit 0.050s)\n", warm_sec);
+    return 1;
+  }
+  CHECK(rep.providers[0].totals.turns == 200);
+  CHECK(ai_token_stats_total(&rep.providers[0].totals) == 200 * 35);
+  ai_usage_report_free(&rep);
+
+  /* Cutoff filtering against cached multi-day turns (3 days before 2026-11-08 -> only 100 recent turns). */
+  ai_usage_collect_ex(&rep, 3, AI_PROVIDER_CLAUDE, AI_COLLECT_CACHE_ONLY, now_override, bigdir, xdir, gdir);
+  CHECK(rep.providers[0].totals.turns == 100);
+  CHECK(ai_token_stats_total(&rep.providers[0].totals) == 100 * 35);
+  ai_usage_report_free(&rep);
+
+  /* Append a new turn -> cache must invalidate via size/mtime change and pick up 201 turns. */
+  bf = fopen(pbuf, "a");
+  CHECK(bf != NULL);
+  fprintf(
+      bf,
+      "{\"type\":\"assistant\",\"timestamp\":\"2026-11-08T09:30:00Z\",\"sessionId\":\"big-s\","
+      "\"cwd\":\"/tmp/big\",\"message\":{\"id\":\"m_extra\",\"model\":\"claude-opus-4-6\","
+      "\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":0,\"output_tokens\":50}}}\n"
+  );
+  CHECK(fclose(bf) == 0);
+  ai_usage_collect_ex(&rep, 0, AI_PROVIDER_CLAUDE, AI_COLLECT_CACHE_ONLY, now_override, bigdir, xdir, gdir);
+  CHECK(rep.providers[0].totals.turns == 201);
+  CHECK(ai_token_stats_total(&rep.providers[0].totals) == 200 * 35 + 150);
   ai_usage_report_free(&rep);
 
   snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
   CHECK(system(cmd) == 0);
-  printf("All C unit tests passed.\n");
+  printf(
+      "All C unit tests passed (cache-only: %.1fms, warm 8MB log cache: %.1fms).\n",
+      cache_only_sec * 1000.0,
+      warm_sec * 1000.0
+  );
   return 0;
 }

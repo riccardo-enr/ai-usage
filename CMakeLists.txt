@@ -18,7 +18,7 @@ find_package(Threads REQUIRED)
 
 add_library(ai_usage_core STATIC src/core.c src/config.c)
 target_include_directories(ai_usage_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(ai_usage_core PUBLIC PkgConfig::SQLITE3 PkgConfig::YAML PkgConfig::CURL m)
+target_link_libraries(ai_usage_core PUBLIC PkgConfig::SQLITE3 PkgConfig::YAML PkgConfig::CURL Threads::Threads m)
 
 add_executable(ai-usage src/cli.c)
 target_link_libraries(ai-usage PRIVATE ai_usage_core)

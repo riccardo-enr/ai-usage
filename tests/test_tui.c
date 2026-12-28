@@ -31,13 +31,20 @@ static void cleanup(void) {
   if (!fixture[0]) return;
   char path[512];
   const char *files[] = {
-      "/.claude/projects/demo/session.jsonl", "/.claude/usage-history.jsonl", "/ai-usage/agy-usage.json"
+      "/.claude/projects/demo/session.jsonl",
+      "/.claude/usage-history.jsonl",
+      "/ai-usage/agy-usage.json",
+      "/ai-usage/log-cache.sqlite",
+      "/ai-usage/log-cache.sqlite-wal",
+      "/ai-usage/log-cache.sqlite-shm",
+      "/bin/agy",
+      "/agy.pid"
   };
   for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
     snprintf(path, sizeof(path), "%s%s", fixture, files[i]);
     unlink(path);
   }
-  const char *dirs[] = {"/.claude/projects/demo", "/.claude/projects", "/.claude", "/ai-usage", ""};
+  const char *dirs[] = {"/.claude/projects/demo", "/.claude/projects", "/.claude", "/ai-usage", "/bin", ""};
   for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
     snprintf(path, sizeof(path), "%s%s", fixture, dirs[i]);
     rmdir(path);
@@ -67,10 +74,26 @@ static void drain(int milliseconds) {
   }
 }
 
+static void expect_within(const char *text, double start_sec, double max_seconds) {
+  double deadline = start_sec + max_seconds;
+  while (!strstr(output, text) && monotonic_seconds() < deadline) drain(20);
+  if (!strstr(output, text)) {
+    double elapsed = monotonic_seconds() - start_sec;
+    fprintf(
+        stderr,
+        "TUI speed/content test failed: '%s' did not appear within %.3fs (elapsed %.3fs)\nCaptured output:\n%.*s\n",
+        text,
+        max_seconds,
+        elapsed,
+        (int)used,
+        output
+    );
+    exit(1);
+  }
+}
+
 static void expect(const char *text) {
-  double deadline = monotonic_seconds() + 5;
-  while (!strstr(output, text) && monotonic_seconds() < deadline) drain(50);
-  require(strstr(output, text) != NULL, text);
+  expect_within(text, monotonic_seconds(), 5.0);
 }
 
 static void key(const char *text) {
@@ -79,8 +102,8 @@ static void key(const char *text) {
   require(write(terminal, text, strlen(text)) == (ssize_t)strlen(text), "send key");
 }
 
-static void launch(const char *executable, const char *provider) {
-  struct winsize size = {.ws_row = 30, .ws_col = 160};
+static void launch_sized(const char *executable, const char *provider, int rows, int cols, const char *extra_bin) {
+  struct winsize size = {.ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols};
   used = 0;
   output[0] = '\0';
   child = forkpty(&terminal, NULL, NULL, &size);
@@ -92,6 +115,12 @@ static void launch(const char *executable, const char *provider) {
     setenv("XDG_CACHE_HOME", fixture, 1);
     setenv("TERM", "xterm-256color", 1);
     setenv("LC_ALL", "C.UTF-8", 1);
+    if (extra_bin) {
+      const char *orig_path = getenv("PATH");
+      char pathbuf[2048];
+      snprintf(pathbuf, sizeof(pathbuf), "%s:%s", extra_bin, orig_path ? orig_path : "");
+      setenv("PATH", pathbuf, 1);
+    }
     if (provider) execl(executable, executable, "--provider", provider, "--refresh", "0", (char *)NULL);
     execl(executable, executable, "--refresh", "0", (char *)NULL);
     _exit(127);
@@ -99,18 +128,27 @@ static void launch(const char *executable, const char *provider) {
   require(fcntl(terminal, F_SETFL, O_NONBLOCK) == 0, "nonblocking PTY");
 }
 
-static void finish(int signal_number) {
+static void launch(const char *executable, const char *provider) {
+  launch_sized(executable, provider, 30, 160, NULL);
+}
+
+static double finish_within(int signal_number, double max_seconds) {
+  double t0 = monotonic_seconds();
   if (signal_number) require(kill(child, signal_number) == 0, "send signal");
   else key("q");
-  double deadline = monotonic_seconds() + 5;
+  double deadline = t0 + max_seconds;
   int status = 0;
   pid_t ended = 0;
   while (monotonic_seconds() < deadline) {
-    drain(30);
+    drain(20);
     ended = waitpid(child, &status, WNOHANG);
     if (ended == child) break;
   }
-  require(ended == child, "exit timeout");
+  double elapsed = monotonic_seconds() - t0;
+  if (ended != child) {
+    fprintf(stderr, "TUI exit exceeded %.3fs budget (elapsed %.3fs)\n", max_seconds, elapsed);
+    exit(1);
+  }
   child = -1;
   require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "clean exit");
   struct termios settings;
@@ -118,6 +156,11 @@ static void finish(int signal_number) {
   require((settings.c_lflag & (ICANON | ECHO)) == (ICANON | ECHO), "restore canonical input and echo");
   close(terminal);
   terminal = -1;
+  return elapsed;
+}
+
+static void finish(int signal_number) {
+  finish_within(signal_number, 5.0);
 }
 
 int main(int argc, char **argv) {
@@ -221,6 +264,44 @@ int main(int argc, char **argv) {
   expect("No ");
   finish(SIGTERM);
 
-  puts("TUI pseudo-terminal tests passed.");
+  /* Startup & quit speed requirement: with expired agy cache + 10s sleeping stub agy,
+   * first usage + "(cached)" + "Refreshing..." must render in < 500ms, and 'q' must exit in < 500ms. */
+  char bindir[300];
+  snprintf(bindir, sizeof(bindir), "%s/bin", fixture);
+  require(mkdir(bindir, 0700) == 0, "create bin dir");
+  snprintf(path, sizeof(path), "%s/agy", bindir);
+  file = fopen(path, "w");
+  require(file != NULL, "create stub agy");
+  fprintf(file, "#!/bin/sh\necho $$ > '%s/agy.pid'\nexec sleep 10\n", fixture);
+  require(fclose(file) == 0, "close stub agy");
+  require(chmod(path, 0755) == 0, "chmod stub agy");
+
+  snprintf(path, sizeof(path), "%s/ai-usage/agy-usage.json", fixture);
+  struct timespec old_times[2] = {
+      {.tv_sec = now - 3600, .tv_nsec = 0},
+      {.tv_sec = now - 3600, .tv_nsec = 0},
+  };
+  require(utimensat(AT_FDCWD, path, old_times, 0) == 0, "backdate agy cache");
+
+  double t0 = monotonic_seconds();
+  launch_sized(argv[1], NULL, 30, 90, bindir);
+  expect_within("25.0%", t0, 0.5);
+  expect_within("40.0%", t0, 0.5);
+  expect_within("(cached)", t0, 0.5);
+  expect_within("Refreshing...", t0, 0.5);
+  double startup_ms = (monotonic_seconds() - t0) * 1000.0;
+  double quit_ms = finish_within(0, 0.5) * 1000.0;
+
+  snprintf(path, sizeof(path), "%s/agy.pid", fixture);
+  file = fopen(path, "r");
+  if (file) {
+    long agy_pid = 0;
+    if (fscanf(file, "%ld", &agy_pid) == 1 && agy_pid > 0) {
+      require(kill((pid_t)agy_pid, 0) != 0, "stub agy process must be terminated on quit");
+    }
+    fclose(file);
+  }
+
+  printf("TUI pseudo-terminal tests passed (cached startup: %.1fms, quit during agy: %.1fms).\n", startup_ms, quit_ms);
   return 0;
 }

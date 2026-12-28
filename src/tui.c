@@ -7,12 +7,14 @@
 
 #include <curses.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <locale.h>
 #include <langinfo.h>
 #include <wchar.h>
 #include <wctype.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -24,9 +26,12 @@
 
 typedef struct {
   pthread_mutex_t mutex;
-  pthread_cond_t wake;
-  bool stop, requested, busy, ready;
+  pthread_cond_t local_wake;
+  pthread_cond_t quota_wake;
+  bool stop, local_requested, local_busy, quota_requested, quota_busy, ready;
   int days;
+  int wake_fd[2];
+  volatile sig_atomic_t cancel;
   ai_usage_report_t result;
 } collector_t;
 
@@ -46,33 +51,70 @@ static void on_signal(int signum) {
   interrupted = 1;
 }
 
-static void *collect_worker(void *arg) {
+static void poke_ui(const collector_t *c) {
+  if (c->wake_fd[1] >= 0) {
+    char b = 'x';
+    ssize_t r = write(c->wake_fd[1], &b, 1);
+    (void)r;
+  }
+}
+
+static void *local_worker(void *arg) {
   collector_t *c = arg;
   pthread_mutex_lock(&c->mutex);
   while (!c->stop) {
-    while (!c->requested && !c->stop) pthread_cond_wait(&c->wake, &c->mutex);
+    while (!c->local_requested && !c->stop) pthread_cond_wait(&c->local_wake, &c->mutex);
     if (c->stop) break;
     int days = c->days;
-    c->requested = false;
-    c->busy = true;
+    c->local_requested = false;
+    c->local_busy = true;
     pthread_mutex_unlock(&c->mutex);
     ai_usage_report_t result;
-    ai_usage_collect(&result, days, collect_mask, 0.0, cfg.claude_dir, cfg.codex_dir, cfg.antigravity_dir);
+    ai_usage_collect_ex(
+        &result, days, collect_mask, AI_COLLECT_CACHE_ONLY, 0.0, cfg.claude_dir, cfg.codex_dir, cfg.antigravity_dir
+    );
     pthread_mutex_lock(&c->mutex);
     if (c->ready) ai_usage_report_free(&c->result);
     c->result = result;
     c->ready = true;
-    c->busy = false;
+    c->local_busy = false;
+    poke_ui(c);
   }
   pthread_mutex_unlock(&c->mutex);
   return NULL;
 }
 
-static void request_collect(collector_t *c, int days) {
+static void *quota_worker(void *arg) {
+  collector_t *c = arg;
+  pthread_mutex_lock(&c->mutex);
+  while (!c->stop) {
+    while (!c->quota_requested && !c->stop) pthread_cond_wait(&c->quota_wake, &c->mutex);
+    if (c->stop) break;
+    c->quota_requested = false;
+    c->quota_busy = true;
+    pthread_mutex_unlock(&c->mutex);
+    bool updated = ai_usage_refresh_quotas(collect_mask, cfg.claude_dir, &c->cancel);
+    pthread_mutex_lock(&c->mutex);
+    c->quota_busy = false;
+    if (updated && !c->stop) {
+      c->local_requested = true;
+      pthread_cond_signal(&c->local_wake);
+    }
+    poke_ui(c);
+  }
+  pthread_mutex_unlock(&c->mutex);
+  return NULL;
+}
+
+static void request_collect(collector_t *c, int days, bool refresh_quotas) {
   pthread_mutex_lock(&c->mutex);
   c->days = days;
-  c->requested = true;
-  pthread_cond_signal(&c->wake);
+  c->local_requested = true;
+  pthread_cond_signal(&c->local_wake);
+  if (refresh_quotas) {
+    c->quota_requested = true;
+    pthread_cond_signal(&c->quota_wake);
+  }
   pthread_mutex_unlock(&c->mutex);
 }
 
@@ -346,6 +388,9 @@ static void quota_card(
     ++y;
     if (has_projection) snprintf(projection, sizeof(projection), "%.0f%%", projected);
     style(has_projection && projected > 100 ? DANGER : MUTED, A_NORMAL);
+    const char *suffix = q->from_history ? " (last recorded)"
+                         : q->is_stale   ? " (cached)"
+                                         : "";
     card_text(
         c,
         y++,
@@ -357,7 +402,7 @@ static void quota_card(
         projection,
         dot,
         source,
-        q->from_history ? " (last recorded)" : ""
+        suffix
     );
   }
   style(MUTED, A_NORMAL);
@@ -548,11 +593,37 @@ int main(int argc, char **argv) {
   }
   setlocale(LC_ALL, "");
   unicode_ui = !strcmp(nl_langinfo(CODESET), "UTF-8") || !strcmp(nl_langinfo(CODESET), "UTF8");
-  collector_t collector = {.mutex = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER};
-  pthread_t thread;
-  int error = pthread_create(&thread, NULL, collect_worker, &collector);
+  collector_t collector = {
+      .mutex = PTHREAD_MUTEX_INITIALIZER,
+      .local_wake = PTHREAD_COND_INITIALIZER,
+      .quota_wake = PTHREAD_COND_INITIALIZER,
+      .wake_fd = {-1, -1},
+  };
+  if (pipe(collector.wake_fd) == 0) {
+    for (int i = 0; i < 2; ++i) {
+      int fl = fcntl(collector.wake_fd[i], F_GETFL, 0);
+      if (fl >= 0) fcntl(collector.wake_fd[i], F_SETFL, fl | O_NONBLOCK);
+      fcntl(collector.wake_fd[i], F_SETFD, FD_CLOEXEC);
+    }
+  }
+  pthread_t local_thread, quota_thread;
+  int error = pthread_create(&local_thread, NULL, local_worker, &collector);
   if (error) {
-    fprintf(stderr, "Cannot start collector: %s\n", strerror(error));
+    fprintf(stderr, "Cannot start local collector: %s\n", strerror(error));
+    if (collector.wake_fd[0] >= 0) close(collector.wake_fd[0]);
+    if (collector.wake_fd[1] >= 0) close(collector.wake_fd[1]);
+    return 1;
+  }
+  error = pthread_create(&quota_thread, NULL, quota_worker, &collector);
+  if (error) {
+    fprintf(stderr, "Cannot start quota refresher: %s\n", strerror(error));
+    pthread_mutex_lock(&collector.mutex);
+    collector.stop = true;
+    pthread_cond_signal(&collector.local_wake);
+    pthread_mutex_unlock(&collector.mutex);
+    pthread_join(local_thread, NULL);
+    if (collector.wake_fd[0] >= 0) close(collector.wake_fd[0]);
+    if (collector.wake_fd[1] >= 0) close(collector.wake_fd[1]);
     return 1;
   }
   struct sigaction action = {0}, old_int, old_term;
@@ -562,11 +633,16 @@ int main(int argc, char **argv) {
   sigaction(SIGTERM, &action, &old_term);
   if (!initscr()) {
     fprintf(stderr, "Cannot initialize terminal.\n");
+    collector.cancel = 1;
     pthread_mutex_lock(&collector.mutex);
     collector.stop = true;
-    pthread_cond_signal(&collector.wake);
+    pthread_cond_signal(&collector.local_wake);
+    pthread_cond_signal(&collector.quota_wake);
     pthread_mutex_unlock(&collector.mutex);
-    pthread_join(thread, NULL);
+    pthread_join(local_thread, NULL);
+    pthread_join(quota_thread, NULL);
+    if (collector.wake_fd[0] >= 0) close(collector.wake_fd[0]);
+    if (collector.wake_fd[1] >= 0) close(collector.wake_fd[1]);
     return 1;
   }
   color_ui = has_colors();
@@ -575,12 +651,12 @@ int main(int argc, char **argv) {
   noecho();
   keypad(stdscr, TRUE);
   curs_set(0);
-  timeout(100);
+  timeout(0);
   ai_usage_report_t report = {0};
   int view = 0, offset = 0;
   bool quit = false;
   time_t last_request = time(NULL);
-  request_collect(&collector, days);
+  request_collect(&collector, days, true);
   while (!quit && !interrupted) {
     pthread_mutex_lock(&collector.mutex);
     if (collector.ready) {
@@ -589,11 +665,11 @@ int main(int argc, char **argv) {
       memset(&collector.result, 0, sizeof(collector.result));
       collector.ready = false;
     }
-    bool busy = collector.busy || collector.requested;
+    bool busy = collector.local_busy || collector.local_requested || collector.quota_busy || collector.quota_requested;
     pthread_mutex_unlock(&collector.mutex);
     time_t now = time(NULL);
     if (!busy && refresh_seconds && difftime(now, last_request) >= refresh_seconds) {
-      request_collect(&collector, days);
+      request_collect(&collector, days, true);
       last_request = now;
       busy = true;
     }
@@ -657,7 +733,24 @@ int main(int argc, char **argv) {
       style(MUTED, A_NORMAL);
     }
     refresh();
-    int key = getch();
+    struct pollfd pfds[2] = {
+        {.fd = STDIN_FILENO, .events = POLLIN},
+        {.fd = collector.wake_fd[0], .events = POLLIN},
+    };
+    nfds_t npfds = collector.wake_fd[0] >= 0 ? 2 : 1;
+    int pr = poll(pfds, npfds, 100);
+    if (npfds == 2 && (pfds[1].revents & POLLIN)) {
+      char drain[64];
+      while (read(collector.wake_fd[0], drain, sizeof(drain)) > 0) {}
+    }
+    int key = ERR;
+    if (pr > 0 && (pfds[0].revents & POLLIN)) {
+      timeout(25);
+      key = getch();
+      timeout(0);
+    } else if (!interrupted) {
+      key = getch();
+    }
     int page = height > 5 ? height - 5 : 1;
     if (key == 'q') quit = true;
     else if (key >= '1' && key <= '4') {
@@ -672,10 +765,9 @@ int main(int argc, char **argv) {
     } else if (key == 'd') {
       days = days == 1 ? 7 : days == 7 ? 30 : days == 30 ? 0 : 1;
       offset = 0;
-      request_collect(&collector, days);
-      last_request = now;
+      request_collect(&collector, days, false);
     } else if (key == 'r') {
-      request_collect(&collector, days);
+      request_collect(&collector, days, true);
       last_request = now;
     } else if (key == 'j' || key == KEY_DOWN) {
       if (offset < INT_MAX) ++offset;
@@ -689,16 +781,20 @@ int main(int argc, char **argv) {
   }
   if (color_ui) restore_theme();
   endwin();
+  collector.cancel = 1;
   pthread_mutex_lock(&collector.mutex);
   collector.stop = true;
-  pthread_cond_signal(&collector.wake);
-  bool busy = collector.busy;
+  pthread_cond_signal(&collector.local_wake);
+  pthread_cond_signal(&collector.quota_wake);
   pthread_mutex_unlock(&collector.mutex);
-  if (busy) fprintf(stderr, "Waiting for the current collection to finish...\n");
-  pthread_join(thread, NULL);
+  pthread_join(local_thread, NULL);
+  pthread_join(quota_thread, NULL);
+  if (collector.wake_fd[0] >= 0) close(collector.wake_fd[0]);
+  if (collector.wake_fd[1] >= 0) close(collector.wake_fd[1]);
   if (collector.ready) ai_usage_report_free(&collector.result);
   ai_usage_report_free(&report);
-  pthread_cond_destroy(&collector.wake);
+  pthread_cond_destroy(&collector.local_wake);
+  pthread_cond_destroy(&collector.quota_wake);
   pthread_mutex_destroy(&collector.mutex);
   sigaction(SIGINT, &old_int, NULL);
   sigaction(SIGTERM, &old_term, NULL);

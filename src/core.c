@@ -8,6 +8,9 @@
 #include <fcntl.h>
 #include <glob.h>
 #include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sqlite3.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -16,6 +19,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -492,7 +496,7 @@ static void cache_path(const char *name, char dir[1024], char path[1100]) {
 
 static void cache_write(const char *dir, const char *path, const strbuf_t *body) {
   char tmp[1200];
-  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+  snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
   mkdir(dir, 0700);
   FILE *f = fopen(tmp, "wb");
   if (!f) return;
@@ -506,7 +510,38 @@ static size_t curl_sink(char *p, size_t size, size_t n, void *ud) {
   return size * n;
 }
 
-static bool claude_api_fetch(const char *token, strbuf_t *body) {
+static pthread_once_t curl_init_once = PTHREAD_ONCE_INIT;
+static void init_curl_global(void) {
+  curl_global_init(CURL_GLOBAL_DEFAULT);
+}
+
+static int curl_progress_cb(
+    void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow
+) {
+  (void)dltotal;
+  (void)dlnow;
+  (void)ultotal;
+  (void)ulnow;
+  const volatile sig_atomic_t *cancel = (const volatile sig_atomic_t *)clientp;
+  return (cancel && *cancel) ? 1 : 0;
+}
+
+static bool claude_read_oauth_token(const char *base_dir, char *token, size_t cap) {
+  if (!cap) return false;
+  token[0] = '\0';
+  char path[1100];
+  snprintf(path, sizeof(path), "%s/.credentials.json", base_dir);
+  char *cred = slurp(path);
+  if (!cred) return false;
+  jspan_t croot = {cred, cred + strlen(cred)}, oauth;
+  if (jobj_find(croot, "claudeAiOauth", &oauth)) jobj_get_str(oauth, "accessToken", token, cap);
+  free(cred);
+  return token[0] != '\0';
+}
+
+static bool claude_api_fetch(const char *token, strbuf_t *body, const volatile sig_atomic_t *cancel) {
+  if (cancel && *cancel) return false;
+  pthread_once(&curl_init_once, init_curl_global);
   CURL *c = curl_easy_init();
   if (!c) return false;
   char auth[600];
@@ -516,10 +551,16 @@ static bool claude_api_fetch(const char *token, strbuf_t *body) {
   curl_easy_setopt(c, CURLOPT_URL, CLAUDE_USAGE_URL);
   curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
   curl_easy_setopt(c, CURLOPT_USERAGENT, "ai-usage");
+  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
   curl_easy_setopt(c, CURLOPT_TIMEOUT, 10L);
   curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_sink);
   curl_easy_setopt(c, CURLOPT_WRITEDATA, body);
+  if (cancel) {
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, curl_progress_cb);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, (void *)(uintptr_t)cancel);
+  }
   long code = 0;
   bool ok = curl_easy_perform(c) == CURLE_OK &&
             curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK && code == 200 && body->buf &&
@@ -529,47 +570,33 @@ static bool claude_api_fetch(const char *token, strbuf_t *body) {
   return ok;
 }
 
-static bool claude_api_window(jspan_t obj, const char *pct_key, ai_quota_window_t *q, double updated) {
+static bool claude_api_window(
+    jspan_t obj, const char *pct_key, ai_quota_window_t *q, double updated, bool stale
+) {
   char iso[64];
   if (!jobj_get_double(obj, pct_key, &q->used_pct)) return false;
   q->has_reset = jobj_get_str(obj, "resets_at", iso, sizeof(iso)) && parse_iso_ts(iso, &q->reset_epoch);
   q->has_updated = true;
   q->updated_epoch = updated;
+  q->is_stale = stale;
   return true;
 }
 
 static void claude_api_quota(ai_provider_usage_t *pu, const char *base_dir, ai_quota_window_t *scoped, int *n_scoped) {
-  char path[1100];
-  snprintf(path, sizeof(path), "%s/.credentials.json", base_dir);
-  char *cred = slurp(path);
-  if (!cred) return;
-  char token[512] = "";
-  jspan_t croot = {cred, cred + strlen(cred)}, oauth;
-  if (jobj_find(croot, "claudeAiOauth", &oauth)) jobj_get_str(oauth, "accessToken", token, sizeof(token));
-  free(cred);
-  if (!*token) return;
+  char token[512];
+  if (!claude_read_oauth_token(base_dir, token, sizeof(token))) return;
 
-  char dir[1024];
+  char dir[1024], path[1100];
   cache_path("claude-usage.json", dir, path);
 
-  /* ponytail: per-process retry gate, unsynchronised; a racing refresh just sends one extra request. */
-  static time_t last_try = 0;
   struct stat st;
-  time_t now = time(NULL);
-  bool fresh = stat(path, &st) == 0 && now - st.st_mtime < CLAUDE_USAGE_TTL;
-  if (!fresh && now - last_try >= CLAUDE_USAGE_TTL) {
-    last_try = now;
-    strbuf_t body;
-    sb_init(&body, 4096);
-    if (claude_api_fetch(token, &body)) cache_write(dir, path, &body);
-    free(body.buf);
-  }
-
   char *buf = slurp(path);
   if (!buf || stat(path, &st) != 0) {
     free(buf);
     return;
   }
+  time_t wall_now = time(NULL);
+  bool stale = (wall_now - st.st_mtime) >= CLAUDE_USAGE_TTL;
   double updated = (double)st.st_mtime;
   jspan_t root = {buf, buf + strlen(buf)}, w;
   static const struct {
@@ -579,7 +606,7 @@ static void claude_api_quota(ai_provider_usage_t *pu, const char *base_dir, ai_q
   for (int i = 0; i < 2; ++i) {
     ai_quota_window_t *q = &pu->quotas[pu->n_quotas];
     memset(q, 0, sizeof(*q));
-    if (!jobj_find(root, windows[i].key, &w) || !claude_api_window(w, "utilization", q, updated)) continue;
+    if (!jobj_find(root, windows[i].key, &w) || !claude_api_window(w, "utilization", q, updated, stale)) continue;
     snprintf(q->label, sizeof(q->label), "%s", windows[i].label);
     q->window_seconds = windows[i].seconds;
     ++pu->n_quotas;
@@ -605,7 +632,7 @@ static void claude_api_quota(ai_provider_usage_t *pu, const char *base_dir, ai_q
     if (jobj_get_str(item, "kind", kind, sizeof(kind)) && !strcmp(kind, "weekly_scoped") &&
         jobj_find(item, "scope", &scope) && jobj_find(scope, "model", &model) &&
         jobj_get_str(model, "display_name", name, sizeof(name)) && *name &&
-        claude_api_window(item, "percent", q, updated)) {
+        claude_api_window(item, "percent", q, updated, stale)) {
       snprintf(q->label, sizeof(q->label), "7d %.12s", name);
       q->window_seconds = 7 * 86400;
       ++*n_scoped;
@@ -672,6 +699,225 @@ static void claude_quota(ai_provider_usage_t *pu, const char *base_dir) {
   for (int i = 0; i < n_scoped; ++i) pu->quotas[pu->n_quotas++] = scoped[i];
 }
 
+static void claude_apply_turn(
+    ai_provider_usage_t *pu,
+    double ts,
+    const char *model,
+    const char *sid,
+    const char *cwd,
+    int64_t inp,
+    int64_t cache_r,
+    int64_t cache_w,
+    int64_t out_tok,
+    int64_t reas,
+    int *last_sidx
+) {
+  int64_t tok = record_turn(pu, ts, model, inp, cache_r, cache_w, out_tok, reas);
+  ai_session_info_t *s = NULL;
+  if (last_sidx && *last_sidx >= 0 && *last_sidx < pu->n_sessions &&
+      strcmp(pu->sessions[*last_sidx].session_id, sid) == 0) {
+    s = &pu->sessions[*last_sidx];
+  } else {
+    s = session_get_or_add(pu, sid);
+    if (s && last_sidx) *last_sidx = (int)(s - pu->sessions);
+  }
+  if (!s) return;
+  if (s->turns == 0) {
+    s->updated_epoch = ts;
+    snprintf(s->cwd, sizeof(s->cwd), "%s", cwd);
+    snprintf(s->model, sizeof(s->model), "%s", model);
+    s->turns = 1;
+    s->total_tokens = tok;
+  } else {
+    s->turns += 1;
+    s->total_tokens += tok;
+    if (ts >= s->updated_epoch) {
+      s->updated_epoch = ts;
+      snprintf(s->model, sizeof(s->model), "%s", model);
+      snprintf(s->cwd, sizeof(s->cwd), "%s", cwd);
+    }
+  }
+}
+
+static bool claude_parse_file(
+    const char *jpath,
+    const struct stat *st,
+    char **line,
+    size_t *line_cap,
+    sqlite3_stmt *ins_stmt,
+    ai_provider_usage_t *pu,
+    double cutoff_epoch,
+    int *last_sidx
+) {
+  FILE *f = fopen(jpath, "r");
+  if (!f) return false;
+
+  char(*seen_ids)[64] = NULL;
+  int n_seen = 0, cap_seen = 0;
+
+  char stem[128] = "";
+  char parent_name[256] = "";
+  const char *slash = strrchr(jpath, '/');
+  if (slash) {
+    snprintf(stem, sizeof(stem), "%s", slash + 1);
+    char *dot = strrchr(stem, '.');
+    if (dot) *dot = '\0';
+    const char *pstart = slash;
+    while (pstart > jpath && *(pstart - 1) != '/') --pstart;
+    size_t plen = (size_t)(slash - pstart);
+    if (plen >= sizeof(parent_name)) plen = sizeof(parent_name) - 1;
+    memcpy(parent_name, pstart, plen);
+    parent_name[plen] = '\0';
+  }
+
+  bool ok = true;
+  ssize_t llen;
+  while ((llen = getline(line, line_cap, f)) > 0) {
+    if (!strstr(*line, "\"assistant\"") || !strstr(*line, "\"usage\"")) continue;
+    jspan_t root = {*line, *line + llen};
+    char ltype[32];
+    if (!jobj_get_str(root, "type", ltype, sizeof(ltype)) || strcmp(ltype, "assistant") != 0) continue;
+    jspan_t msg, usage;
+    if (!jobj_find(root, "message", &msg) || !jobj_find(msg, "usage", &usage)) continue;
+
+    char mid[64];
+    if (jobj_get_str(msg, "id", mid, sizeof(mid)) && *mid) {
+      bool dup = false;
+      for (int k = 0; k < n_seen; ++k) {
+        if (strcmp(seen_ids[k], mid) == 0) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) continue;
+      if (n_seen >= cap_seen) {
+        int ncap = cap_seen ? cap_seen * 2 : 64;
+        void *np = realloc(seen_ids, (size_t)ncap * sizeof(*seen_ids));
+        if (np) {
+          seen_ids = np;
+          cap_seen = ncap;
+        }
+      }
+      if (n_seen < cap_seen) {
+        snprintf(seen_ids[n_seen++], 64, "%s", mid);
+      }
+    }
+
+    char ts_str[64];
+    double ts = (double)st->st_mtime;
+    if (jobj_get_str(root, "timestamp", ts_str, sizeof(ts_str))) {
+      parse_iso_ts(ts_str, &ts);
+    }
+    if (!ins_stmt && cutoff_epoch > 0.0 && ts < cutoff_epoch) continue;
+
+    char model[128] = "claude";
+    jobj_get_str(msg, "model", model, sizeof(model));
+    int64_t inp = jobj_get_i64(usage, "input_tokens", 0);
+    int64_t cache_r = jobj_get_i64(usage, "cache_read_input_tokens", 0);
+    int64_t cache_w = jobj_get_i64(usage, "cache_creation_input_tokens", 0);
+    int64_t out = jobj_get_i64(usage, "output_tokens", 0);
+    int64_t reas = 0;
+    jspan_t details;
+    if (jobj_find(usage, "output_tokens_details", &details)) {
+      reas = jobj_get_i64(details, "thinking_tokens", 0);
+    }
+    reas = reas > 0 && out > 0 ? (reas < out ? reas : out) : 0;
+    int64_t out_tok = out - reas;
+
+    char sid[128];
+    if (!jobj_get_str(root, "sessionId", sid, sizeof(sid)) || !*sid) {
+      snprintf(sid, sizeof(sid), "%s", stem);
+    }
+    char cwd[512];
+    if (!jobj_get_str(root, "cwd", cwd, sizeof(cwd)) || !*cwd) {
+      snprintf(cwd, sizeof(cwd), "%s", parent_name);
+    }
+
+    if (ins_stmt) {
+      sqlite3_reset(ins_stmt);
+      sqlite3_bind_text(ins_stmt, 1, jpath, -1, SQLITE_STATIC);
+      sqlite3_bind_double(ins_stmt, 2, ts);
+      sqlite3_bind_text(ins_stmt, 3, model, -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(ins_stmt, 4, sid, -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(ins_stmt, 5, cwd, -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(ins_stmt, 6, inp);
+      sqlite3_bind_int64(ins_stmt, 7, cache_r);
+      sqlite3_bind_int64(ins_stmt, 8, cache_w);
+      sqlite3_bind_int64(ins_stmt, 9, out_tok);
+      sqlite3_bind_int64(ins_stmt, 10, reas);
+      if (sqlite3_step(ins_stmt) != SQLITE_DONE) {
+        ok = false;
+        break;
+      }
+    } else if (pu) {
+      claude_apply_turn(pu, ts, model, sid, cwd, inp, cache_r, cache_w, out_tok, reas, last_sidx);
+    }
+  }
+  free(seen_ids);
+  fclose(f);
+  return ok;
+}
+
+static sqlite3 *open_log_cache(void) {
+  char dir[1024], path[1100];
+  cache_path("log-cache.sqlite", dir, path);
+  mkdir(dir, 0700);
+  sqlite3 *db = NULL;
+  if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK) {
+    if (db) sqlite3_close(db);
+    return NULL;
+  }
+  sqlite3_busy_timeout(db, 200);
+  if (sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", NULL, NULL, NULL) != SQLITE_OK) {
+    sqlite3_close(db);
+    return NULL;
+  }
+  int ver = 0;
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &st, NULL) == SQLITE_OK) {
+    if (sqlite3_step(st) == SQLITE_ROW) ver = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+  }
+  if (ver != 1) {
+    const char *schema =
+        "BEGIN IMMEDIATE;"
+        "DROP TABLE IF EXISTS claude_turns;"
+        "DROP TABLE IF EXISTS files;"
+        "CREATE TABLE files ("
+        "  path TEXT PRIMARY KEY,"
+        "  mtime_sec INTEGER NOT NULL,"
+        "  mtime_nsec INTEGER NOT NULL,"
+        "  size INTEGER NOT NULL"
+        ");"
+        "CREATE TABLE claude_turns ("
+        "  path TEXT NOT NULL,"
+        "  ts REAL NOT NULL,"
+        "  model TEXT NOT NULL,"
+        "  sid TEXT NOT NULL,"
+        "  cwd TEXT NOT NULL,"
+        "  inp INTEGER NOT NULL,"
+        "  cache_r INTEGER NOT NULL,"
+        "  cache_w INTEGER NOT NULL,"
+        "  out_tok INTEGER NOT NULL,"
+        "  reas INTEGER NOT NULL"
+        ");"
+        "CREATE INDEX idx_claude_turns_path_ts ON claude_turns(path, ts);"
+        "PRAGMA user_version = 1;"
+        "COMMIT;";
+    if (sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK) {
+      sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+      sqlite3_close(db);
+      return NULL;
+    }
+  }
+  return db;
+}
+
+typedef struct {
+  const char *path;
+  struct stat st;
+} claude_file_t;
+
 static void collect_claude(ai_provider_usage_t *pu, const char *base_dir, double cutoff_epoch) {
   snprintf(pu->provider, sizeof(pu->provider), "claude");
   claude_quota(pu, base_dir);
@@ -681,121 +927,156 @@ static void collect_claude(ai_provider_usage_t *pu, const char *base_dir, double
   glob_t g;
   if (glob(pattern, GLOB_NOSORT, NULL, &g) != 0) return;
 
+  claude_file_t *elig = NULL;
+  size_t n_elig = 0;
+  if (g.gl_pathc > 0) elig = malloc(g.gl_pathc * sizeof(*elig));
+  for (size_t i = 0; elig && i < g.gl_pathc; ++i) {
+    struct stat st;
+    if (stat(g.gl_pathv[i], &st) != 0) continue;
+    if (cutoff_epoch > 0.0 && (double)st.st_mtime < cutoff_epoch) continue;
+    elig[n_elig].path = g.gl_pathv[i];
+    elig[n_elig].st = st;
+    ++n_elig;
+  }
+
   char *line = NULL;
   size_t line_cap = 0;
+  int last_sidx = -1;
+  bool used_cache = false;
 
-  for (size_t i = 0; i < g.gl_pathc; ++i) {
-    const char *jpath = g.gl_pathv[i];
-    struct stat st;
-    if (stat(jpath, &st) != 0) continue;
-    if (cutoff_epoch > 0.0 && (double)st.st_mtime < cutoff_epoch) continue;
+  sqlite3 *db = n_elig > 0 ? open_log_cache() : NULL;
+  if (db) {
+    sqlite3_stmt *sel_file = NULL, *del_turns = NULL, *ins_turn = NULL, *ups_file = NULL, *sel_turns = NULL;
+    bool prep_ok =
+        sqlite3_prepare_v2(db, "SELECT mtime_sec, mtime_nsec, size FROM files WHERE path = ?", -1, &sel_file, NULL) ==
+            SQLITE_OK &&
+        sqlite3_prepare_v2(db, "DELETE FROM claude_turns WHERE path = ?", -1, &del_turns, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(
+            db,
+            "INSERT INTO claude_turns(path, ts, model, sid, cwd, inp, cache_r, cache_w, out_tok, reas) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            -1,
+            &ins_turn,
+            NULL
+        ) == SQLITE_OK &&
+        sqlite3_prepare_v2(
+            db,
+            "INSERT OR REPLACE INTO files(path, mtime_sec, mtime_nsec, size) VALUES(?, ?, ?, ?)",
+            -1,
+            &ups_file,
+            NULL
+        ) == SQLITE_OK &&
+        sqlite3_prepare_v2(
+            db,
+            "SELECT ts, model, sid, cwd, inp, cache_r, cache_w, out_tok, reas "
+            "FROM claude_turns WHERE path = ? AND (? <= 0.0 OR ts >= ?)",
+            -1,
+            &sel_turns,
+            NULL
+        ) == SQLITE_OK;
 
-    FILE *f = fopen(jpath, "r");
-    if (!f) continue;
-
-    char(*seen_ids)[64] = NULL;
-    int n_seen = 0, cap_seen = 0;
-
-    char stem[128] = "";
-    char parent_name[256] = "";
-    const char *slash = strrchr(jpath, '/');
-    if (slash) {
-      snprintf(stem, sizeof(stem), "%s", slash + 1);
-      char *dot = strrchr(stem, '.');
-      if (dot) *dot = '\0';
-      const char *pstart = slash;
-      while (pstart > jpath && *(pstart - 1) != '/') --pstart;
-      size_t plen = (size_t)(slash - pstart);
-      if (plen >= sizeof(parent_name)) plen = sizeof(parent_name) - 1;
-      memcpy(parent_name, pstart, plen);
-      parent_name[plen] = '\0';
-    }
-
-    ssize_t llen;
-    while ((llen = getline(&line, &line_cap, f)) > 0) {
-      if (!strstr(line, "\"assistant\"") && !strstr(line, "\"usage\"")) continue;
-      jspan_t root = {line, line + llen};
-      char ltype[32];
-      if (!jobj_get_str(root, "type", ltype, sizeof(ltype)) || strcmp(ltype, "assistant") != 0) continue;
-      jspan_t msg, usage;
-      if (!jobj_find(root, "message", &msg) || !jobj_find(msg, "usage", &usage)) continue;
-
-      char mid[64];
-      if (jobj_get_str(msg, "id", mid, sizeof(mid)) && *mid) {
-        bool dup = false;
-        for (int k = 0; k < n_seen; ++k) {
-          if (strcmp(seen_ids[k], mid) == 0) {
-            dup = true;
-            break;
+    if (prep_ok) {
+      size_t *missed = malloc(n_elig * sizeof(*missed));
+      size_t n_missed = 0;
+      for (size_t i = 0; missed && i < n_elig; ++i) {
+        sqlite3_reset(sel_file);
+        sqlite3_bind_text(sel_file, 1, elig[i].path, -1, SQLITE_STATIC);
+        bool hit = false;
+        if (sqlite3_step(sel_file) == SQLITE_ROW) {
+          int64_t ms = sqlite3_column_int64(sel_file, 0);
+          int64_t mn = sqlite3_column_int64(sel_file, 1);
+          int64_t sz = sqlite3_column_int64(sel_file, 2);
+          if (ms == (int64_t)elig[i].st.st_mtim.tv_sec && mn == (int64_t)elig[i].st.st_mtim.tv_nsec &&
+              sz == (int64_t)elig[i].st.st_size) {
+            hit = true;
           }
         }
-        if (dup) continue;
-        if (n_seen >= cap_seen) {
-          int ncap = cap_seen ? cap_seen * 2 : 64;
-          void *np = realloc(seen_ids, (size_t)ncap * sizeof(*seen_ids));
-          if (np) {
-            seen_ids = np;
-            cap_seen = ncap;
+        if (!hit) missed[n_missed++] = i;
+      }
+
+      bool tx_ok = missed != NULL;
+      if (tx_ok && n_missed > 0) {
+        if (sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK) {
+          for (size_t k = 0; k < n_missed; ++k) {
+            const claude_file_t *cf = &elig[missed[k]];
+            sqlite3_reset(del_turns);
+            sqlite3_bind_text(del_turns, 1, cf->path, -1, SQLITE_STATIC);
+            if (sqlite3_step(del_turns) != SQLITE_DONE) {
+              tx_ok = false;
+              break;
+            }
+            if (!claude_parse_file(cf->path, &cf->st, &line, &line_cap, ins_turn, NULL, 0.0, NULL)) {
+              tx_ok = false;
+              break;
+            }
+            sqlite3_reset(ups_file);
+            sqlite3_bind_text(ups_file, 1, cf->path, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(ups_file, 2, (int64_t)cf->st.st_mtim.tv_sec);
+            sqlite3_bind_int64(ups_file, 3, (int64_t)cf->st.st_mtim.tv_nsec);
+            sqlite3_bind_int64(ups_file, 4, (int64_t)cf->st.st_size);
+            if (sqlite3_step(ups_file) != SQLITE_DONE) {
+              tx_ok = false;
+              break;
+            }
           }
-        }
-        if (n_seen < cap_seen) {
-          snprintf(seen_ids[n_seen++], 64, "%s", mid);
-        }
-      }
-
-      char ts_str[64];
-      double ts = (double)st.st_mtime;
-      if (jobj_get_str(root, "timestamp", ts_str, sizeof(ts_str))) {
-        parse_iso_ts(ts_str, &ts);
-      }
-      if (cutoff_epoch > 0.0 && ts < cutoff_epoch) continue;
-
-      char model[128] = "claude";
-      jobj_get_str(msg, "model", model, sizeof(model));
-      int64_t inp = jobj_get_i64(usage, "input_tokens", 0);
-      int64_t cache_r = jobj_get_i64(usage, "cache_read_input_tokens", 0);
-      int64_t cache_w = jobj_get_i64(usage, "cache_creation_input_tokens", 0);
-      int64_t out = jobj_get_i64(usage, "output_tokens", 0);
-      int64_t reas = 0;
-      jspan_t details;
-      if (jobj_find(usage, "output_tokens_details", &details)) {
-        reas = jobj_get_i64(details, "thinking_tokens", 0);
-      }
-
-      reas = reas > 0 && out > 0 ? (reas < out ? reas : out) : 0;
-      int64_t tok = record_turn(pu, ts, model, inp, cache_r, cache_w, out - reas, reas);
-
-      char sid[128];
-      if (!jobj_get_str(root, "sessionId", sid, sizeof(sid)) || !*sid) {
-        snprintf(sid, sizeof(sid), "%s", stem);
-      }
-      char cwd[512];
-      if (!jobj_get_str(root, "cwd", cwd, sizeof(cwd)) || !*cwd) {
-        snprintf(cwd, sizeof(cwd), "%s", parent_name);
-      }
-
-      ai_session_info_t *s = session_get_or_add(pu, sid);
-      if (s) {
-        if (s->turns == 0) {
-          s->updated_epoch = ts;
-          snprintf(s->cwd, sizeof(s->cwd), "%s", cwd);
-          snprintf(s->model, sizeof(s->model), "%s", model);
-          s->turns = 1;
-          s->total_tokens = tok;
+          if (tx_ok && sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) tx_ok = false;
+          if (!tx_ok) sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
         } else {
-          s->turns += 1;
-          s->total_tokens += tok;
-          if (ts >= s->updated_epoch) {
-            s->updated_epoch = ts;
-            snprintf(s->model, sizeof(s->model), "%s", model);
-            snprintf(s->cwd, sizeof(s->cwd), "%s", cwd);
-          }
+          tx_ok = false;
         }
       }
+
+      if (tx_ok) {
+        for (size_t i = 0; i < n_elig; ++i) {
+          sqlite3_reset(sel_turns);
+          sqlite3_bind_text(sel_turns, 1, elig[i].path, -1, SQLITE_STATIC);
+          sqlite3_bind_double(sel_turns, 2, cutoff_epoch);
+          sqlite3_bind_double(sel_turns, 3, cutoff_epoch);
+          while (sqlite3_step(sel_turns) == SQLITE_ROW) {
+            double ts = sqlite3_column_double(sel_turns, 0);
+            const char *model = (const char *)sqlite3_column_text(sel_turns, 1);
+            const char *sid = (const char *)sqlite3_column_text(sel_turns, 2);
+            const char *cwd = (const char *)sqlite3_column_text(sel_turns, 3);
+            int64_t inp = sqlite3_column_int64(sel_turns, 4);
+            int64_t cache_r = sqlite3_column_int64(sel_turns, 5);
+            int64_t cache_w = sqlite3_column_int64(sel_turns, 6);
+            int64_t out_tok = sqlite3_column_int64(sel_turns, 7);
+            int64_t reas = sqlite3_column_int64(sel_turns, 8);
+            claude_apply_turn(
+                pu,
+                ts,
+                model ? model : "claude",
+                sid ? sid : "",
+                cwd ? cwd : "",
+                inp,
+                cache_r,
+                cache_w,
+                out_tok,
+                reas,
+                &last_sidx
+            );
+          }
+        }
+        used_cache = true;
+      }
+      free(missed);
     }
-    free(seen_ids);
-    fclose(f);
+
+    sqlite3_finalize(sel_file);
+    sqlite3_finalize(del_turns);
+    sqlite3_finalize(ins_turn);
+    sqlite3_finalize(ups_file);
+    sqlite3_finalize(sel_turns);
+    sqlite3_close(db);
   }
+
+  if (!used_cache) {
+    for (size_t i = 0; i < n_elig; ++i) {
+      claude_parse_file(elig[i].path, &elig[i].st, &line, &line_cap, NULL, pu, cutoff_epoch, &last_sidx);
+    }
+  }
+
+  free(elig);
   free(line);
   globfree(&g);
   pu->sessions_count = pu->n_sessions;
@@ -1132,15 +1413,112 @@ static bool jarray_next(jspan_t array, const char **cursor, jspan_t *value) {
   return true;
 }
 
-static bool agy_usage_fetch(strbuf_t *body) {
-  FILE *p = popen(
-      "PATH=\"$PATH:$HOME/.local/bin\" timeout -k 1 15 agy -p /usage --output-format json </dev/null 2>/dev/null", "r"
-  );
-  if (!p) return false;
+typedef struct {
+  pid_t pid;
+  int fd;
+  double deadline;
+} agy_proc_t;
+
+static double monotonic_now(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static bool agy_spawn(agy_proc_t *proc) {
+  proc->pid = -1;
+  proc->fd = -1;
+  proc->deadline = 0.0;
+  int pfd[2];
+  if (pipe(pfd) != 0) return false;
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pfd[0]);
+    close(pfd[1]);
+    return false;
+  }
+  if (pid == 0) {
+    setpgid(0, 0);
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      dup2(devnull, STDIN_FILENO);
+      dup2(devnull, STDERR_FILENO);
+      if (devnull > 2) close(devnull);
+    }
+    dup2(pfd[1], STDOUT_FILENO);
+    close(pfd[0]);
+    close(pfd[1]);
+    execlp(
+        "sh",
+        "sh",
+        "-c",
+        "PATH=\"$PATH:$HOME/.local/bin\" exec agy -p /usage --output-format json",
+        (char *)NULL
+    );
+    _exit(127);
+  }
+  setpgid(pid, pid);
+  close(pfd[1]);
+  int fl = fcntl(pfd[0], F_GETFL, 0);
+  if (fl >= 0) fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+  proc->pid = pid;
+  proc->fd = pfd[0];
+  proc->deadline = monotonic_now() + 15.0;
+  return true;
+}
+
+static void agy_kill_and_reap(pid_t pid) {
+  kill(-pid, SIGTERM);
+  int st = 0;
+  double give_up = monotonic_now() + 0.15;
+  while (monotonic_now() < give_up) {
+    pid_t r = waitpid(pid, &st, WNOHANG);
+    if (r == pid || (r < 0 && errno != EINTR)) return;
+    struct timespec nap = {.tv_sec = 0, .tv_nsec = 10000000L};
+    nanosleep(&nap, NULL);
+  }
+  kill(-pid, SIGKILL);
+  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+}
+
+static bool agy_wait(agy_proc_t *proc, strbuf_t *body, const volatile sig_atomic_t *cancel) {
+  if (proc->pid <= 0 || proc->fd < 0) return false;
+  bool aborted = false;
   char chunk[4096];
-  size_t n;
-  while ((n = fread(chunk, 1, sizeof(chunk), p)) > 0) sb_append(body, chunk, n);
-  return pclose(p) == 0 && body->buf && strstr(body->buf, "\"groups\"");
+  for (;;) {
+    if ((cancel && *cancel) || monotonic_now() >= proc->deadline) {
+      aborted = true;
+      break;
+    }
+    struct pollfd pfd = {.fd = proc->fd, .events = POLLIN};
+    int pr = poll(&pfd, 1, 50);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      aborted = true;
+      break;
+    }
+    if (pr == 0) continue;
+    ssize_t n = read(proc->fd, chunk, sizeof(chunk));
+    if (n > 0) {
+      sb_append(body, chunk, (size_t)n);
+    } else if (n == 0) {
+      break;
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+      aborted = true;
+      break;
+    }
+  }
+  close(proc->fd);
+  proc->fd = -1;
+  if (aborted) {
+    agy_kill_and_reap(proc->pid);
+    proc->pid = -1;
+    return false;
+  }
+  int st = 0;
+  while (waitpid(proc->pid, &st, 0) < 0 && errno == EINTR) {}
+  proc->pid = -1;
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0 && body->buf && strstr(body->buf, "\"groups\"") != NULL;
 }
 
 /* "Gemini Models" -> "Gemini", "Claude and GPT models" -> "Claude/GPT". */
@@ -1158,7 +1536,7 @@ static void agy_group_label(const char *name, char *out, size_t cap) {
   snprintf(out, cap, "%s", tmp);
 }
 
-static void agy_parse_quota(ai_provider_usage_t *pu, const char *json, double updated) {
+static void agy_parse_quota(ai_provider_usage_t *pu, const char *json, double updated, bool stale) {
   jspan_t root = {json, json + strlen(json)}, command, data, groups, group;
   if (!jobj_find(root, "command", &command) || !jobj_find(command, "data", &data) ||
       !jobj_find(data, "groups", &groups))
@@ -1188,6 +1566,7 @@ static void agy_parse_quota(ai_provider_usage_t *pu, const char *json, double up
                        q->reset_epoch > 0.0;
         q->has_updated = true;
         q->updated_epoch = updated;
+        q->is_stale = stale;
       }
     }
   }
@@ -1196,20 +1575,12 @@ static void agy_parse_quota(ai_provider_usage_t *pu, const char *json, double up
 static void agy_quota(ai_provider_usage_t *pu) {
   char dir[1024], path[1100];
   cache_path("agy-usage.json", dir, path);
-  /* ponytail: per-process retry gate, unsynchronised, same as the Claude usage API. */
-  static time_t last_try = 0;
   struct stat st;
-  time_t now = time(NULL);
-  bool fresh = stat(path, &st) == 0 && now - st.st_mtime < AGY_USAGE_TTL;
-  if (!fresh && now - last_try >= AGY_USAGE_TTL) {
-    last_try = now;
-    strbuf_t body;
-    sb_init(&body, 4096);
-    if (agy_usage_fetch(&body)) cache_write(dir, path, &body);
-    free(body.buf);
-  }
   char *buf = slurp(path);
-  if (buf && stat(path, &st) == 0) agy_parse_quota(pu, buf, (double)st.st_mtime);
+  if (buf && stat(path, &st) == 0) {
+    bool stale = (time(NULL) - st.st_mtime) >= AGY_USAGE_TTL;
+    agy_parse_quota(pu, buf, (double)st.st_mtime, stale);
+  }
   free(buf);
   snprintf(pu->quota_note, sizeof(pu->quota_note), "%s", pu->n_quotas ? "agy /usage" : "unavailable");
 }
@@ -1369,10 +1740,89 @@ static int cmp_day_desc(const void *a, const void *b) {
   return strcmp(db->key, da->key);
 }
 
-void ai_usage_collect(
+bool ai_usage_refresh_quotas(
+    int provider_mask, const char *claude_dir, const volatile sig_atomic_t *cancel
+) {
+  if (cancel && *cancel) return false;
+  const char *home = getenv("HOME");
+  if (!home) home = "";
+  char def_claude[512];
+  snprintf(def_claude, sizeof(def_claude), "%s/.claude", home);
+  const char *cdir = (claude_dir && *claude_dir) ? claude_dir : def_claude;
+
+  static pthread_mutex_t retry_mu = PTHREAD_MUTEX_INITIALIZER;
+  static time_t agy_last_try = 0, claude_last_try = 0;
+  static char agy_last_path[1100] = "", claude_last_path[1100] = "";
+
+  time_t now = time(NULL);
+  struct stat st;
+  bool updated = false;
+
+  /* 1. Spawn agy /usage first so it runs concurrently with Claude's HTTPS request. */
+  char agy_dir[1024], agy_path[1100];
+  agy_proc_t agy_proc = {.pid = -1, .fd = -1, .deadline = 0.0};
+  bool agy_started = false;
+  if (provider_mask & AI_PROVIDER_ANTIGRAVITY) {
+    cache_path("agy-usage.json", agy_dir, agy_path);
+    bool fresh = stat(agy_path, &st) == 0 && now - st.st_mtime < AGY_USAGE_TTL;
+    bool should_try = false;
+    if (!fresh) {
+      pthread_mutex_lock(&retry_mu);
+      if (strcmp(agy_last_path, agy_path) != 0 || now - agy_last_try >= AGY_USAGE_TTL) {
+        agy_last_try = now;
+        snprintf(agy_last_path, sizeof(agy_last_path), "%s", agy_path);
+        should_try = true;
+      }
+      pthread_mutex_unlock(&retry_mu);
+    }
+    if (should_try && !(cancel && *cancel)) agy_started = agy_spawn(&agy_proc);
+  }
+
+  /* 2. Fetch Claude OAuth usage API while agy is running. */
+  if ((provider_mask & AI_PROVIDER_CLAUDE) && !(cancel && *cancel)) {
+    char cl_dir[1024], cl_path[1100], token[512];
+    cache_path("claude-usage.json", cl_dir, cl_path);
+    bool fresh = stat(cl_path, &st) == 0 && now - st.st_mtime < CLAUDE_USAGE_TTL;
+    if (!fresh && claude_read_oauth_token(cdir, token, sizeof(token))) {
+      bool should_try = false;
+      pthread_mutex_lock(&retry_mu);
+      if (strcmp(claude_last_path, cl_path) != 0 || now - claude_last_try >= CLAUDE_USAGE_TTL) {
+        claude_last_try = now;
+        snprintf(claude_last_path, sizeof(claude_last_path), "%s", cl_path);
+        should_try = true;
+      }
+      pthread_mutex_unlock(&retry_mu);
+      if (should_try) {
+        strbuf_t body;
+        sb_init(&body, 4096);
+        if (claude_api_fetch(token, &body, cancel)) {
+          cache_write(cl_dir, cl_path, &body);
+          updated = true;
+        }
+        free(body.buf);
+      }
+    }
+  }
+
+  /* 3. Finish collecting and reaping agy /usage. */
+  if (agy_started) {
+    strbuf_t body;
+    sb_init(&body, 4096);
+    if (agy_wait(&agy_proc, &body, cancel)) {
+      cache_write(agy_dir, agy_path, &body);
+      updated = true;
+    }
+    free(body.buf);
+  }
+
+  return updated;
+}
+
+void ai_usage_collect_ex(
     ai_usage_report_t *out,
     int days,
     int provider_mask,
+    int flags,
     double now_override,
     const char *claude_dir,
     const char *codex_dir,
@@ -1391,22 +1841,22 @@ void ai_usage_collect(
   snprintf(def_codex, sizeof(def_codex), "%s/.codex", home);
   snprintf(def_agy, sizeof(def_agy), "%s/.gemini", home);
 
+  const char *eff_claude = (claude_dir && *claude_dir) ? claude_dir : def_claude;
+  const char *eff_codex = (codex_dir && *codex_dir) ? codex_dir : def_codex;
+  const char *eff_agy = (antigravity_dir && *antigravity_dir) ? antigravity_dir : def_agy;
+
+  if (!(flags & AI_COLLECT_CACHE_ONLY)) {
+    ai_usage_refresh_quotas(provider_mask, eff_claude, NULL);
+  }
+
   if (provider_mask & AI_PROVIDER_CLAUDE) {
-    collect_claude(
-        &out->providers[out->n_providers++], (claude_dir && *claude_dir) ? claude_dir : def_claude, cutoff
-    );
+    collect_claude(&out->providers[out->n_providers++], eff_claude, cutoff);
   }
   if (provider_mask & AI_PROVIDER_CODEX) {
-    collect_codex(
-        &out->providers[out->n_providers++], (codex_dir && *codex_dir) ? codex_dir : def_codex, cutoff
-    );
+    collect_codex(&out->providers[out->n_providers++], eff_codex, cutoff);
   }
   if (provider_mask & AI_PROVIDER_ANTIGRAVITY) {
-    collect_antigravity(
-        &out->providers[out->n_providers++],
-        (antigravity_dir && *antigravity_dir) ? antigravity_dir : def_agy,
-        cutoff
-    );
+    collect_antigravity(&out->providers[out->n_providers++], eff_agy, cutoff);
   }
 
   for (int i = 0; i < out->n_providers; ++i) {
@@ -1421,6 +1871,20 @@ void ai_usage_collect(
       qsort(pu->sessions, (size_t)pu->n_sessions, sizeof(ai_session_info_t), cmp_session_desc);
     }
   }
+}
+
+void ai_usage_collect(
+    ai_usage_report_t *out,
+    int days,
+    int provider_mask,
+    double now_override,
+    const char *claude_dir,
+    const char *codex_dir,
+    const char *antigravity_dir
+) {
+  ai_usage_collect_ex(
+      out, days, provider_mask, AI_COLLECT_DEFAULT, now_override, claude_dir, codex_dir, antigravity_dir
+  );
 }
 
 void ai_usage_report_free(ai_usage_report_t *r) {

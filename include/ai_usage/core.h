@@ -1,6 +1,7 @@
 #ifndef AI_USAGE_CORE_H
 #define AI_USAGE_CORE_H
 
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -34,6 +35,7 @@ typedef struct {
   double updated_epoch;
   bool has_updated;
   bool from_history;
+  bool is_stale;
   bool is_token_window;
   int64_t window_tokens;
   int64_t window_turns;
@@ -90,6 +92,11 @@ bool ai_quota_projected_tokens(const ai_quota_window_t *qw, double now, int64_t 
 void ai_fmt_tokens(int64_t n, char *buf, size_t cap);
 void ai_fmt_duration(double seconds, char *buf, size_t cap);
 
+enum {
+  AI_COLLECT_DEFAULT = 0,
+  AI_COLLECT_CACHE_ONLY = 1 << 0,
+};
+
 void ai_usage_collect(
     ai_usage_report_t *out,
     int days,
@@ -98,6 +105,23 @@ void ai_usage_collect(
     const char *claude_dir,
     const char *codex_dir,
     const char *antigravity_dir
+);
+
+void ai_usage_collect_ex(
+    ai_usage_report_t *out,
+    int days,
+    int provider_mask,
+    int flags,
+    double now_override,
+    const char *claude_dir,
+    const char *codex_dir,
+    const char *antigravity_dir
+);
+
+bool ai_usage_refresh_quotas(
+    int provider_mask,
+    const char *claude_dir,
+    const volatile sig_atomic_t *cancel
 );
 
 void ai_usage_report_free(ai_usage_report_t *r);
