@@ -5,13 +5,15 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #undef curl_easy_getinfo
 
 CURLcode curl_easy_perform(CURL *curl) {
   const char *reply = getenv("FAKE_CLAUDE_REPLY");
   CURLcode (*real)(CURL *);
-  *(void **)&real = dlsym(RTLD_NEXT, "curl_easy_perform");
+  void *symbol = dlsym(RTLD_NEXT, "curl_easy_perform");
+  memcpy(&real, &symbol, sizeof(real));
   if (!reply || !real) return CURLE_FAILED_INIT;
   char url[1024];
   snprintf(url, sizeof(url), "file://%s", reply);

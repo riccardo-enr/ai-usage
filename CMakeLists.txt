@@ -50,6 +50,19 @@ add_test(NAME tui_help COMMAND ai-usage-tui --help)
 set_tests_properties(tui_help PROPERTIES PASS_REGULAR_EXPRESSION "Keys: 1-4/Tab")
 add_test(NAME tui_invalid_days COMMAND ai-usage-tui --days -1)
 add_test(NAME tui_invalid_provider COMMAND ai-usage-tui --provider unknown)
+# In a build tree of its own: installing rewrites the tree's manifest and generated files.
+add_test(NAME install_relative_prefix COMMAND sh -c "\
+    rm -rf relative-prefix && \
+    '${CMAKE_COMMAND}' -S '${CMAKE_SOURCE_DIR}' -B relative-prefix/build -G '${CMAKE_GENERATOR}' >/dev/null && \
+    cd relative-prefix && '${CMAKE_COMMAND}' --install build --component units --prefix out >/dev/null && \
+    grep -q '^ExecStart=\"/' out/share/systemd/user/ai-usage-quota.service && \
+    grep -q '^Exec=\"/' out/share/applications/com.riccardo.AiUsage.desktop"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+find_program(CXX_COMPILER NAMES c++ g++ clang++)
+if(CXX_COMPILER)
+    add_test(NAME header_is_cxx_compatible COMMAND ${CXX_COMPILER} -std=c++17 -x c++ -fsyntax-only
+        ${CMAKE_SOURCE_DIR}/include/ai_usage/core.h)
+endif()
 add_test(NAME cli_invalid_provider COMMAND ai-usage --provider unknown)
 add_test(NAME tui_missing_refresh COMMAND ai-usage-tui --refresh)
 add_test(NAME tui_redirected_output COMMAND ai-usage-tui)
@@ -62,13 +75,14 @@ install(FILES assets/com.riccardo.AiUsage.png DESTINATION share/icons/hicolor/51
 install(FILES assets/com.riccardo.AiUsage.png DESTINATION share/icons/hicolor/256x256/apps)
 install(FILES assets/com.riccardo.AiUsage.png DESTINATION share/pixmaps)
 set(desktop_install_code [=[
-    set(AI_USAGE_EXECUTABLE "${CMAKE_INSTALL_PREFIX}/bin/ai-usage-gtk")
+    get_filename_component(AI_USAGE_BIN "${CMAKE_INSTALL_PREFIX}/bin" ABSOLUTE)
+    set(AI_USAGE_EXECUTABLE "${AI_USAGE_BIN}/ai-usage-gtk")
     configure_file(
         "@CMAKE_CURRENT_SOURCE_DIR@/assets/com.riccardo.AiUsage.desktop.in"
         "@CMAKE_CURRENT_BINARY_DIR@/com.riccardo.AiUsage.desktop"
         @ONLY
     )
-    set(AI_USAGE_CLI "${CMAKE_INSTALL_PREFIX}/bin/ai-usage")
+    set(AI_USAGE_CLI "${AI_USAGE_BIN}/ai-usage")
     configure_file(
         "@CMAKE_CURRENT_SOURCE_DIR@/assets/ai-usage-quota.service.in"
         "@CMAKE_CURRENT_BINARY_DIR@/ai-usage-quota.service"
@@ -76,7 +90,7 @@ set(desktop_install_code [=[
     )
 ]=])
 string(CONFIGURE "${desktop_install_code}" desktop_install_code @ONLY)
-install(CODE "${desktop_install_code}")
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/com.riccardo.AiUsage.desktop" DESTINATION share/applications)
+install(CODE "${desktop_install_code}" COMPONENT units)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/com.riccardo.AiUsage.desktop" DESTINATION share/applications COMPONENT units)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ai-usage-quota.service" assets/ai-usage-quota.timer
-    DESTINATION share/systemd/user)
+    DESTINATION share/systemd/user COMPONENT units)

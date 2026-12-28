@@ -501,10 +501,16 @@ static void cache_path(const char *name, char dir[1024], char path[1100]) {
 
 static bool cache_write(const char *dir, const char *path, const strbuf_t *body) {
   char tmp[1200];
-  snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+  snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
   mkdir(dir, 0700);
-  FILE *f = fopen(tmp, "wb");
-  if (!f) return false;
+  int fd = mkostemp(tmp, O_CLOEXEC);
+  if (fd < 0) return false;
+  FILE *f = fdopen(fd, "wb");
+  if (!f) {
+    close(fd);
+    unlink(tmp);
+    return false;
+  }
   bool ok = fwrite(body->buf, 1, body->len, f) == body->len;
   ok = fclose(f) == 0 && ok && rename(tmp, path) == 0;
   if (!ok) unlink(tmp);
@@ -521,6 +527,10 @@ static void init_curl_global(void) {
   curl_global_init(CURL_GLOBAL_DEFAULT);
 }
 
+static bool cancelled(const volatile sig_atomic_t *cancel) {
+  return cancel && __atomic_load_n(cancel, __ATOMIC_RELAXED);
+}
+
 static int curl_progress_cb(
     void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow
 ) {
@@ -528,8 +538,7 @@ static int curl_progress_cb(
   (void)dlnow;
   (void)ultotal;
   (void)ulnow;
-  const volatile sig_atomic_t *cancel = (const volatile sig_atomic_t *)clientp;
-  return (cancel && *cancel) ? 1 : 0;
+  return cancelled(clientp) ? 1 : 0;
 }
 
 static bool claude_read_oauth_token(const char *base_dir, char *token, size_t cap) {
@@ -546,7 +555,7 @@ static bool claude_read_oauth_token(const char *base_dir, char *token, size_t ca
 }
 
 static bool claude_api_fetch(const char *token, strbuf_t *body, const volatile sig_atomic_t *cancel) {
-  if (cancel && *cancel) return false;
+  if (cancelled(cancel)) return false;
   pthread_once(&curl_init_once, init_curl_global);
   CURL *c = curl_easy_init();
   if (!c) return false;
@@ -861,6 +870,16 @@ static bool claude_parse_file(
   return ok;
 }
 
+static int log_cache_version(sqlite3 *db) {
+  int ver = 0;
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &st, NULL) == SQLITE_OK) {
+    if (sqlite3_step(st) == SQLITE_ROW) ver = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+  }
+  return ver;
+}
+
 static sqlite3 *open_log_cache(void) {
   char dir[1024], path[1100];
   cache_path("log-cache.sqlite", dir, path);
@@ -875,15 +894,17 @@ static sqlite3 *open_log_cache(void) {
     sqlite3_close(db);
     return NULL;
   }
-  int ver = 0;
-  sqlite3_stmt *st = NULL;
-  if (sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &st, NULL) == SQLITE_OK) {
-    if (sqlite3_step(st) == SQLITE_ROW) ver = sqlite3_column_int(st, 0);
-    sqlite3_finalize(st);
-  }
-  if (ver != 1) {
+  if (log_cache_version(db) != 1) {
+    /* Check again under the write lock: another process may have just created and filled the tables. */
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
+      sqlite3_close(db);
+      return NULL;
+    }
+    if (log_cache_version(db) == 1) {
+      sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+      return db;
+    }
     const char *schema =
-        "BEGIN IMMEDIATE;"
         "DROP TABLE IF EXISTS claude_turns;"
         "DROP TABLE IF EXISTS files;"
         "CREATE TABLE files ("
@@ -1030,12 +1051,14 @@ static void collect_claude(ai_provider_usage_t *pu, const char *base_dir, double
       }
 
       if (tx_ok) {
-        for (size_t i = 0; i < n_elig; ++i) {
+        const ai_provider_usage_t before = *pu; /* quotas only: no turn has been added yet */
+        int rc = SQLITE_DONE;
+        for (size_t i = 0; i < n_elig && rc == SQLITE_DONE; ++i) {
           sqlite3_reset(sel_turns);
           sqlite3_bind_text(sel_turns, 1, elig[i].path, -1, SQLITE_STATIC);
           sqlite3_bind_double(sel_turns, 2, cutoff_epoch);
           sqlite3_bind_double(sel_turns, 3, cutoff_epoch);
-          while (sqlite3_step(sel_turns) == SQLITE_ROW) {
+          while ((rc = sqlite3_step(sel_turns)) == SQLITE_ROW) {
             double ts = sqlite3_column_double(sel_turns, 0);
             const char *model = (const char *)sqlite3_column_text(sel_turns, 1);
             const char *sid = (const char *)sqlite3_column_text(sel_turns, 2);
@@ -1060,7 +1083,14 @@ static void collect_claude(ai_provider_usage_t *pu, const char *base_dir, double
             );
           }
         }
-        used_cache = true;
+        used_cache = rc == SQLITE_DONE;
+        if (!used_cache) { /* drop the partial counts and parse the logs directly */
+          free(pu->by_model);
+          free(pu->by_day);
+          free(pu->sessions);
+          *pu = before;
+          last_sidx = -1;
+        }
       }
       free(missed);
     }
@@ -1433,7 +1463,7 @@ static bool agy_spawn(agy_proc_t *proc) {
   proc->fd = -1;
   proc->deadline = 0.0;
   int pfd[2];
-  if (pipe(pfd) != 0) return false;
+  if (pipe2(pfd, O_CLOEXEC) != 0) return false;
   pid_t pid = fork();
   if (pid < 0) {
     close(pfd[0]);
@@ -1442,15 +1472,14 @@ static bool agy_spawn(agy_proc_t *proc) {
   }
   if (pid == 0) {
     setpgid(0, 0);
+    if (pfd[1] == STDOUT_FILENO) fcntl(pfd[1], F_SETFD, 0);
+    else dup2(pfd[1], STDOUT_FILENO); /* the copy stays open in agy; the pipe itself is close-on-exec */
     int devnull = open("/dev/null", O_RDWR);
     if (devnull >= 0) {
       dup2(devnull, STDIN_FILENO);
       dup2(devnull, STDERR_FILENO);
       if (devnull > 2) close(devnull);
     }
-    dup2(pfd[1], STDOUT_FILENO);
-    close(pfd[0]);
-    close(pfd[1]);
     execlp(
         "sh",
         "sh",
@@ -1489,7 +1518,7 @@ static bool agy_wait(agy_proc_t *proc, strbuf_t *body, const volatile sig_atomic
   bool aborted = false;
   char chunk[4096];
   for (;;) {
-    if ((cancel && *cancel) || monotonic_now() >= proc->deadline) {
+    if (cancelled(cancel) || monotonic_now() >= proc->deadline) {
       aborted = true;
       break;
     }
@@ -1518,7 +1547,7 @@ static bool agy_wait(agy_proc_t *proc, strbuf_t *body, const volatile sig_atomic
   pid_t reaped = 0;
   while (!aborted && (reaped = waitpid(proc->pid, &st, WNOHANG)) != proc->pid) {
     if (reaped < 0 && errno != EINTR) break;
-    aborted = (cancel && *cancel) || monotonic_now() >= proc->deadline;
+    aborted = cancelled(cancel) || monotonic_now() >= proc->deadline;
     struct timespec nap = {.tv_sec = 0, .tv_nsec = 10000000L};
     if (!aborted) nanosleep(&nap, NULL);
   }
@@ -1755,7 +1784,7 @@ int ai_usage_refresh_quotas(
     void (*on_update)(void *),
     void *user
 ) {
-  if (cancel && *cancel) return 0;
+  if (cancelled(cancel)) return 0;
   const char *home = getenv("HOME");
   if (!home) home = "";
   char def_claude[512];
@@ -1787,11 +1816,11 @@ int ai_usage_refresh_quotas(
       }
       pthread_mutex_unlock(&retry_mu);
     }
-    if (should_try && !(cancel && *cancel)) agy_started = agy_spawn(&agy_proc);
+    if (should_try && !cancelled(cancel)) agy_started = agy_spawn(&agy_proc);
   }
 
   /* 2. Fetch Claude OAuth usage API while agy is running. */
-  if ((provider_mask & AI_PROVIDER_CLAUDE) && !(cancel && *cancel)) {
+  if ((provider_mask & AI_PROVIDER_CLAUDE) && !cancelled(cancel)) {
     char cl_dir[1024], cl_path[1100], token[512];
     cache_path("claude-usage.json", cl_dir, cl_path);
     bool fresh = !force && stat(cl_path, &st) == 0 && now - st.st_mtime < CLAUDE_USAGE_TTL;

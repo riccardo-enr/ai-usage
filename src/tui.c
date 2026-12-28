@@ -31,7 +31,7 @@ typedef struct {
   bool stop, local_requested, local_busy, quota_requested, quota_force, quota_busy, ready;
   int days;
   int wake_fd[2];
-  volatile sig_atomic_t cancel;
+  volatile sig_atomic_t cancel; /* written and read with __atomic builtins */
   ai_usage_report_t result;
 } collector_t;
 
@@ -642,7 +642,7 @@ int main(int argc, char **argv) {
   sigaction(SIGTERM, &action, &old_term);
   if (!initscr()) {
     fprintf(stderr, "Cannot initialize terminal.\n");
-    collector.cancel = 1;
+    __atomic_store_n(&collector.cancel, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&collector.mutex);
     collector.stop = true;
     pthread_cond_signal(&collector.local_wake);
@@ -752,6 +752,8 @@ int main(int argc, char **argv) {
       char drain[64];
       while (read(collector.wake_fd[0], drain, sizeof(drain)) > 0) {}
     }
+    /* The terminal is gone: poll() would return at once forever. */
+    if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL))) break;
     int key = ERR;
     if (pr > 0 && (pfds[0].revents & POLLIN)) {
       timeout(25);
@@ -790,7 +792,7 @@ int main(int argc, char **argv) {
   }
   if (color_ui) restore_theme();
   endwin();
-  collector.cancel = 1;
+  __atomic_store_n(&collector.cancel, 1, __ATOMIC_RELAXED);
   pthread_mutex_lock(&collector.mutex);
   collector.stop = true;
   pthread_cond_signal(&collector.local_wake);

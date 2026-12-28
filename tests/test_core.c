@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <math.h>
+#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,11 +16,32 @@
 static const char *swap_from, *swap_to;
 int fclose(FILE *f) {
   int (*real)(FILE *);
-  *(void **)&real = dlsym(RTLD_NEXT, "fclose");
+  void *symbol = dlsym(RTLD_NEXT, "fclose");
+  memcpy(&real, &symbol, sizeof(real));
   int rc = real(f);
   if (swap_from) {
     if (rename(swap_from, swap_to) != 0) rc = EOF;
     swap_from = NULL;
+  }
+  return rc;
+}
+
+/* Replaces sqlite3_step to inject one database error, or one competing process, into the log cache code. */
+static int fail_turn_row;             /* fail when this many cached turns have been read */
+static const char *competing_dir;     /* another collection that runs right after the version check */
+int sqlite3_step(sqlite3_stmt *stmt) {
+  int (*real)(sqlite3_stmt *);
+  void *symbol = dlsym(RTLD_NEXT, "sqlite3_step");
+  memcpy(&real, &symbol, sizeof(real));
+  const char *sql = sqlite3_sql(stmt);
+  if (fail_turn_row && sql && !strncmp(sql, "SELECT ts, model", 16) && --fail_turn_row == 0) return SQLITE_IOERR;
+  int rc = real(stmt);
+  if (competing_dir && sql && !strcmp(sql, "PRAGMA user_version;")) {
+    const char *dir = competing_dir;
+    competing_dir = NULL;
+    ai_usage_report_t other;
+    ai_usage_collect_ex(&other, 0, AI_PROVIDER_CLAUDE, AI_COLLECT_CACHE_ONLY, 0.0, dir, dir, dir);
+    ai_usage_report_free(&other);
   }
   return rc;
 }
@@ -210,7 +232,7 @@ int main(void) {
   snprintf(pbuf, sizeof(pbuf), "%s/agy", bindir);
   CHECK(write_text(pbuf, "#!/bin/sh\nexec sleep 10\n") == 0);
   CHECK(chmod(pbuf, 0755) == 0);
-  const char *orig_path = getenv("PATH");
+  char *orig_path = getenv("PATH") ? strdup(getenv("PATH")) : NULL; /* setenv may invalidate getenv's result */
   char new_path[2048];
   snprintf(new_path, sizeof(new_path), "%s:%s", bindir, orig_path ? orig_path : "");
   CHECK(setenv("PATH", new_path, 1) == 0);
@@ -236,6 +258,7 @@ int main(void) {
   CHECK(rep.providers[2].n_quotas == 4 && rep.providers[2].quotas[0].is_stale);
   ai_usage_report_free(&rep);
   if (orig_path) CHECK(setenv("PATH", orig_path, 1) == 0);
+  free(orig_path);
 
   /* A cache replaced while it is read: the old quota must keep its old age. */
   char fresh_path[600];
@@ -320,6 +343,32 @@ int main(void) {
   CHECK(rep.providers[0].totals.turns == 201);
   CHECK(ai_token_stats_total(&rep.providers[0].totals) == 200 * 35 + 150);
   ai_usage_report_free(&rep);
+
+  /* A database error halfway through the cached turns: the logs are parsed directly, nothing is lost or doubled. */
+  fail_turn_row = 100;
+  ai_usage_collect_ex(&rep, 0, AI_PROVIDER_CLAUDE, AI_COLLECT_CACHE_ONLY, now_override, bigdir, xdir, gdir);
+  CHECK(fail_turn_row == 0);
+  CHECK(rep.providers[0].totals.turns == 201 && rep.providers[0].n_sessions == 1);
+  CHECK(ai_token_stats_total(&rep.providers[0].totals) == 200 * 35 + 150);
+  ai_usage_report_free(&rep);
+
+  /* Another process creates and fills a new log cache at the same time: its rows must survive. */
+  snprintf(cmd, sizeof(cmd), "rm -f '%s/ai-usage/log-cache.sqlite'*", cache);
+  CHECK(system(cmd) == 0);
+  competing_dir = bigdir;
+  ai_usage_collect_ex(&rep, 0, AI_PROVIDER_CLAUDE, AI_COLLECT_CACHE_ONLY, now_override, cdir, xdir, gdir);
+  CHECK(!competing_dir);
+  ai_usage_report_free(&rep);
+  sqlite3 *log_db = NULL;
+  sqlite3_stmt *rows = NULL;
+  snprintf(pbuf, sizeof(pbuf), "%s/ai-usage/log-cache.sqlite", cache);
+  CHECK(sqlite3_open(pbuf, &log_db) == SQLITE_OK);
+  CHECK(sqlite3_prepare_v2(
+            log_db, "SELECT COUNT(*) FROM claude_turns WHERE path LIKE '%/bigclaude/%'", -1, &rows, NULL
+        ) == SQLITE_OK);
+  CHECK(sqlite3_step(rows) == SQLITE_ROW && sqlite3_column_int(rows, 0) == 201);
+  sqlite3_finalize(rows);
+  sqlite3_close(log_db);
 
   snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
   CHECK(system(cmd) == 0);

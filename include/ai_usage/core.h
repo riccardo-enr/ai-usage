@@ -120,6 +120,7 @@ void ai_usage_collect_ex(
 
 /* Fetches expired quota caches; force also refetches fresh ones and skips the retry throttle.
  * on_update (optional) runs on the calling thread after each provider's cache is written.
+ * cancel (optional) may be set from another thread with __atomic_store_n.
  * Returns the AI_PROVIDER_* mask of the caches written. */
 int ai_usage_refresh_quotas(
     int provider_mask,

@@ -106,6 +106,27 @@ static void key(const char *text) {
   require(write(terminal, text, strlen(text)) == (ssize_t)strlen(text), "send key");
 }
 
+static const char *preload; /* fake curl, for the programs under test only */
+static bool ignore_hangup;
+
+static void child_environment(const char *cache_home, const char *extra_bin) {
+  setenv("HOME", fixture, 1);
+  setenv("XDG_RUNTIME_DIR", fixture, 1);
+  setenv("XDG_DATA_HOME", fixture, 1);
+  setenv("XDG_CACHE_HOME", cache_home, 1);
+  setenv("TERM", "xterm-256color", 1);
+  setenv("LC_ALL", "C.UTF-8", 1);
+  const char *names[] = {"PATH", "LD_PRELOAD"};
+  const char *first[] = {extra_bin, preload};
+  for (int i = 0; i < 2; ++i) {
+    if (!first[i]) continue;
+    const char *rest = getenv(names[i]);
+    char value[4096];
+    snprintf(value, sizeof(value), "%s%s%s", first[i], rest && *rest ? ":" : "", rest ? rest : "");
+    setenv(names[i], value, 1);
+  }
+}
+
 static void launch_sized(const char *executable, const char *provider, int rows, int cols, const char *extra_bin) {
   struct winsize size = {.ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols};
   used = 0;
@@ -113,23 +134,30 @@ static void launch_sized(const char *executable, const char *provider, int rows,
   child = forkpty(&terminal, NULL, NULL, &size);
   require(child >= 0, "forkpty");
   if (child == 0) {
-    setenv("HOME", fixture, 1);
-    setenv("XDG_RUNTIME_DIR", fixture, 1);
-    setenv("XDG_DATA_HOME", fixture, 1);
-    setenv("XDG_CACHE_HOME", fixture, 1);
-    setenv("TERM", "xterm-256color", 1);
-    setenv("LC_ALL", "C.UTF-8", 1);
-    if (extra_bin) {
-      const char *orig_path = getenv("PATH");
-      char pathbuf[2048];
-      snprintf(pathbuf, sizeof(pathbuf), "%s:%s", extra_bin, orig_path ? orig_path : "");
-      setenv("PATH", pathbuf, 1);
-    }
+    child_environment(fixture, extra_bin);
+    if (ignore_hangup) signal(SIGHUP, SIG_IGN);
     if (provider) execl(executable, executable, "--provider", provider, "--refresh", "0", (char *)NULL);
     execl(executable, executable, "--refresh", "0", (char *)NULL);
     _exit(127);
   }
   require(fcntl(terminal, F_SETFL, O_NONBLOCK) == 0, "nonblocking PTY");
+}
+
+/* Exit code of `ai-usage --refresh-quotas` for one provider, or all if NULL; stderr is discarded. */
+static int refresh_quotas(const char *executable, const char *provider, const char *cache_home, const char *extra_bin) {
+  pid_t pid = fork();
+  require(pid >= 0, "fork CLI");
+  if (pid == 0) {
+    child_environment(cache_home, extra_bin);
+    int null_fd = open("/dev/null", O_WRONLY);
+    if (null_fd >= 0) dup2(null_fd, STDERR_FILENO);
+    if (provider) execl(executable, executable, "--refresh-quotas", "--provider", provider, (char *)NULL);
+    execl(executable, executable, "--refresh-quotas", (char *)NULL);
+    _exit(127);
+  }
+  int status = 0;
+  require(waitpid(pid, &status, 0) == pid && WIFEXITED(status), "CLI exits");
+  return WEXITSTATUS(status);
 }
 
 static void launch(const char *executable, const char *provider) {
@@ -184,6 +212,21 @@ static void age_cache(const char *name, int seconds) {
   struct timespec then = {.tv_sec = time(NULL) - seconds};
   struct timespec times[2] = {then, then};
   require(utimensat(AT_FDCWD, path, times, 0) == 0, "set cache age");
+}
+
+/* Waits until the stub agy has written its pid. */
+static long wait_for_pid(const char *path) {
+  double deadline = monotonic_seconds() + 5.0;
+  long pid = 0;
+  while (pid <= 0 && monotonic_seconds() < deadline) {
+    drain(20);
+    FILE *file = fopen(path, "r");
+    if (!file) continue;
+    if (fscanf(file, "%ld", &pid) != 1) pid = 0;
+    fclose(file);
+  }
+  require(pid > 0, "stub agy started");
+  return pid;
 }
 
 static int agy_runs(void) {
@@ -330,17 +373,11 @@ int main(int argc, char **argv) {
   expect_within("(cached)", t0, 0.5);
   expect_within("Refreshing...", t0, 0.5);
   double startup_ms = (monotonic_seconds() - t0) * 1000.0;
+  char pid_path[512];
+  snprintf(pid_path, sizeof(pid_path), "%s/agy.pid", fixture);
+  long agy_pid = wait_for_pid(pid_path);
   double quit_ms = finish_within(0, 0.5) * 1000.0;
-
-  snprintf(path, sizeof(path), "%s/agy.pid", fixture);
-  file = fopen(path, "r");
-  if (file) {
-    long agy_pid = 0;
-    if (fscanf(file, "%ld", &agy_pid) == 1 && agy_pid > 0) {
-      require(kill((pid_t)agy_pid, 0) != 0, "stub agy process must be terminated on quit");
-    }
-    fclose(file);
-  }
+  require(kill((pid_t)agy_pid, 0) != 0, "stub agy process must be terminated on quit");
 
   /* Claude's quota is drawn while agy (the 10 s stub) is still running. */
   snprintf(path, sizeof(path), "%s/.claude/.credentials.json", fixture);
@@ -349,7 +386,8 @@ int main(int argc, char **argv) {
   fputs("{\"claudeAiOauth\":{\"accessToken\":\"test-token\"}}", file);
   require(fclose(file) == 0, "write credentials fixture");
   snprintf(path, sizeof(path), "%s/claude-reply.json", fixture);
-  require(setenv("FAKE_CLAUDE_REPLY", path, 1) == 0 && setenv("LD_PRELOAD", argv[3], 1) == 0, "preload fake curl");
+  require(setenv("FAKE_CLAUDE_REPLY", path, 1) == 0, "set fake Claude reply");
+  preload = argv[3];
   claude_reply(61.5);
   t0 = monotonic_seconds();
   launch_sized(argv[1], NULL, 30, 90, bindir);
@@ -381,36 +419,24 @@ int main(int argc, char **argv) {
 
   /* The timer's command fetches although both caches are fresh. */
   claude_reply(37.5);
-  char command[2048];
-  snprintf(
-      command,
-      sizeof(command),
-      "HOME='%s' XDG_CACHE_HOME='%s' PATH='%s':\"$PATH\" '%s' --refresh-quotas && grep -q 37.5 '%s/ai-usage/claude-usage.json'",
-      fixture,
-      fixture,
-      bindir,
-      argv[2],
-      fixture
-  );
-  require(system(command) == 0, "--refresh-quotas must fetch fresh caches");
+  require(refresh_quotas(argv[2], NULL, fixture, bindir) == 0, "--refresh-quotas must fetch fresh caches");
   expect_agy_runs(3);
+  snprintf(path, sizeof(path), "%s/ai-usage/claude-usage.json", fixture);
+  file = fopen(path, "r");
+  require(file != NULL, "open refreshed Claude cache");
+  char body[512] = "";
+  size_t body_len = fread(body, 1, sizeof(body) - 1, file);
+  body[body_len] = '\0';
+  fclose(file);
+  require(strstr(body, "37.5") != NULL, "--refresh-quotas must store the new Claude reply");
 
   /* A cache that cannot be written is a failed refresh. */
-  snprintf(
-      command,
-      sizeof(command),
-      "HOME='%s' XDG_CACHE_HOME='%s/no/dir' PATH='%s':\"$PATH\" '%s' --provider antigravity --refresh-quotas 2>/dev/null",
-      fixture,
-      fixture,
-      bindir,
-      argv[2]
-  );
-  int write_status = system(command);
-  require(WIFEXITED(write_status) && WEXITSTATUS(write_status) == 1, "unwritable cache must exit 1");
+  char missing_dir[300];
+  snprintf(missing_dir, sizeof(missing_dir), "%s/no/dir", fixture);
+  require(refresh_quotas(argv[2], "antigravity", missing_dir, bindir) == 1, "unwritable agy cache must exit 1");
+  require(refresh_quotas(argv[2], "claude", missing_dir, bindir) == 1, "unwritable Claude cache must exit 1");
 
   /* agy closes its output but does not exit: quitting must not wait for it. */
-  char pid_path[512];
-  snprintf(pid_path, sizeof(pid_path), "%s/agy.pid", fixture);
   unlink(pid_path);
   snprintf(path, sizeof(path), "%s/agy", bindir);
   file = fopen(path, "w");
@@ -424,12 +450,22 @@ int main(int argc, char **argv) {
   require(fclose(file) == 0, "close stub agy");
   age_cache("agy-usage.json", 3600);
   launch_sized(argv[1], NULL, 30, 90, bindir);
-  double pid_deadline = monotonic_seconds() + 5.0;
-  while (access(pid_path, F_OK) != 0 && monotonic_seconds() < pid_deadline) drain(20);
-  require(access(pid_path, F_OK) == 0, "lingering agy started");
+  wait_for_pid(pid_path);
   drain(200);
   drain(200);
   finish_within(0, 0.5);
+
+  /* The terminal disappears and SIGHUP is ignored: the TUI must exit instead of spinning. */
+  ignore_hangup = true;
+  launch_sized(argv[1], "codex", 30, 90, bindir);
+  expect("codex");
+  close(terminal);
+  terminal = -1;
+  double hangup_deadline = monotonic_seconds() + 2.0;
+  pid_t hung_up = 0;
+  while ((hung_up = waitpid(child, NULL, WNOHANG)) == 0 && monotonic_seconds() < hangup_deadline) usleep(20000);
+  require(hung_up == child, "exit when the terminal disappears");
+  child = -1;
 
   printf("TUI pseudo-terminal tests passed (cached startup: %.1fms, quit during agy: %.1fms).\n", startup_ms, quit_ms);
   return 0;
