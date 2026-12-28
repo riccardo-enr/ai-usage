@@ -5,6 +5,46 @@ The GTK dashboard shows provider quota, reset times, projected
 usage at reset, and tokens recorded today. The Models, Daily, and Sessions tabs
 show the underlying usage breakdowns.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/riccardo-enr/ai-usage/main/install.sh | sh
+```
+
+This builds the latest `main` and installs everything under `~/.local`:
+
+| Command | What it opens |
+| --- | --- |
+| `ai-usage-tui` | Terminal dashboard |
+| `ai-usage-gtk` | Desktop dashboard, also in the application launcher as AI Usage |
+| `ai-usage` | Report in the terminal (`--help` lists the options) |
+
+The build needs a C compiler, CMake, and a few libraries. The script lists
+whatever is missing and stops before installing. On Debian or Ubuntu:
+
+```sh
+sudo apt install build-essential cmake pkg-config curl libsqlite3-dev libyaml-dev \
+  libcurl4-openssl-dev libncurses-dev libgtk-4-dev libadwaita-1-dev
+```
+
+To install somewhere else, set `AI_USAGE_PREFIX`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/riccardo-enr/ai-usage/main/install.sh | AI_USAGE_PREFIX=/your/path sh
+```
+
+## Update
+
+```sh
+ai-usage update
+```
+
+This updates both dashboards, the CLI, and the timer units to the latest `main`,
+in the place they are installed. If the download or the build fails, the
+installed version stays as it is. Restart any open dashboard afterwards.
+
+Versions before 0.4.0 do not have this command; run the install line instead.
+
 ## Screenshots
 
 Native GTK dashboard with sample data.
@@ -17,26 +57,14 @@ Quota windows, reset times, and today's tokens in the dark theme.
 
 Token composition, daily usage, and expanded provider details in the light theme.
 
-## Install and update
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/riccardo-enr/ai-usage/main/install.sh | sh
-```
-
-The script builds the latest `main` and installs the terminal and GTK dashboards,
-the CLI, and the timer units under `~/.local`. It lists any missing build
-requirement and changes nothing until the build succeeds. Set `AI_USAGE_PREFIX`
-for another destination.
-
-To update everything to the latest version, run `ai-usage update`.
-
-## Build and run
+## Build from source
 
 Install Pixi and the following system dependencies. Package names vary by
 distribution.
 
 - A C11 compiler, CMake 3.20 or later, Ninja, and pkg-config
-- Development libraries for SQLite3, GTK4, Libadwaita, and ncursesw
+- Development libraries for SQLite3, libyaml, libcurl, GTK4, Libadwaita, and
+  ncursesw
 
 ```text
 pixi run gui
@@ -105,13 +133,13 @@ use ASCII borders and bars, and terminals without color use monochrome styling.
 | `1` - `4`, `Tab` | Select Overview, Models, Daily, or Sessions |
 | `j` / `k`, down / up | Scroll one row |
 | `PageDown` / `PageUp`, `Home` / `End` | Scroll by page or jump to either end |
-| `p` | Cycle all, Claude and Codex |
+| `p` | Cycle all, Claude, Codex, and Antigravity |
 | `d` | Cycle 1, 7, 30 days, and all time |
 | `r` | Refresh usage and fetch quotas now, even if the cache is fresh |
 | `q` | Quit |
 
 The default is seven days, all providers, and automatic refresh every 60 seconds.
-Options are `--days N`, `--all`, `--provider all|claude|codex`,
+Options are `--days N`, `--all`, `--provider all|claude|codex|antigravity`,
 and `--refresh SECONDS` (`0` disables automatic refresh). `--help` lists the
 options and controls. Provider filtering uses the collected report immediately;
 changing days collects a new report. The previous report stays visible during
