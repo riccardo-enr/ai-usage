@@ -473,9 +473,14 @@ static sqlite3 *open_sqlite_ro(const char *path) {
 #define CLAUDE_USAGE_URL "https://api.anthropic.com/api/oauth/usage"
 #define CLAUDE_USAGE_TTL 300
 
-static char *slurp(const char *path) {
+/* st (optional) describes the file that was read, even if path is replaced meanwhile. */
+static char *slurp(const char *path, struct stat *st) {
   FILE *f = fopen(path, "rb");
   if (!f) return NULL;
+  if (st && fstat(fileno(f), st) != 0) {
+    fclose(f);
+    return NULL;
+  }
   strbuf_t sb;
   sb_init(&sb, 4096);
   char chunk[4096];
@@ -494,15 +499,16 @@ static void cache_path(const char *name, char dir[1024], char path[1100]) {
   snprintf(path, 1100, "%.1000s/%s", dir, name);
 }
 
-static void cache_write(const char *dir, const char *path, const strbuf_t *body) {
+static bool cache_write(const char *dir, const char *path, const strbuf_t *body) {
   char tmp[1200];
   snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
   mkdir(dir, 0700);
   FILE *f = fopen(tmp, "wb");
-  if (!f) return;
+  if (!f) return false;
   bool ok = fwrite(body->buf, 1, body->len, f) == body->len;
-  if (fclose(f) == 0 && ok) rename(tmp, path);
-  else unlink(tmp);
+  ok = fclose(f) == 0 && ok && rename(tmp, path) == 0;
+  if (!ok) unlink(tmp);
+  return ok;
 }
 
 static size_t curl_sink(char *p, size_t size, size_t n, void *ud) {
@@ -531,7 +537,7 @@ static bool claude_read_oauth_token(const char *base_dir, char *token, size_t ca
   token[0] = '\0';
   char path[1100];
   snprintf(path, sizeof(path), "%s/.credentials.json", base_dir);
-  char *cred = slurp(path);
+  char *cred = slurp(path, NULL);
   if (!cred) return false;
   jspan_t croot = {cred, cred + strlen(cred)}, oauth;
   if (jobj_find(croot, "claudeAiOauth", &oauth)) jobj_get_str(oauth, "accessToken", token, cap);
@@ -590,11 +596,8 @@ static void claude_api_quota(ai_provider_usage_t *pu, const char *base_dir, ai_q
   cache_path("claude-usage.json", dir, path);
 
   struct stat st;
-  char *buf = slurp(path);
-  if (!buf || stat(path, &st) != 0) {
-    free(buf);
-    return;
-  }
+  char *buf = slurp(path, &st);
+  if (!buf) return;
   time_t wall_now = time(NULL);
   bool stale = (wall_now - st.st_mtime) >= CLAUDE_USAGE_TTL;
   double updated = (double)st.st_mtime;
@@ -1510,15 +1513,19 @@ static bool agy_wait(agy_proc_t *proc, strbuf_t *body, const volatile sig_atomic
   }
   close(proc->fd);
   proc->fd = -1;
-  if (aborted) {
-    agy_kill_and_reap(proc->pid);
-    proc->pid = -1;
-    return false;
-  }
+  /* agy can linger after closing its output, so this wait also obeys cancel and the deadline. */
   int st = 0;
-  while (waitpid(proc->pid, &st, 0) < 0 && errno == EINTR) {}
+  pid_t reaped = 0;
+  while (!aborted && (reaped = waitpid(proc->pid, &st, WNOHANG)) != proc->pid) {
+    if (reaped < 0 && errno != EINTR) break;
+    aborted = (cancel && *cancel) || monotonic_now() >= proc->deadline;
+    struct timespec nap = {.tv_sec = 0, .tv_nsec = 10000000L};
+    if (!aborted) nanosleep(&nap, NULL);
+  }
+  if (aborted) agy_kill_and_reap(proc->pid);
+  bool exited = !aborted && reaped == proc->pid;
   proc->pid = -1;
-  return WIFEXITED(st) && WEXITSTATUS(st) == 0 && body->buf && strstr(body->buf, "\"groups\"") != NULL;
+  return exited && WIFEXITED(st) && WEXITSTATUS(st) == 0 && body->buf && strstr(body->buf, "\"groups\"") != NULL;
 }
 
 /* "Gemini Models" -> "Gemini", "Claude and GPT models" -> "Claude/GPT". */
@@ -1576,8 +1583,8 @@ static void agy_quota(ai_provider_usage_t *pu) {
   char dir[1024], path[1100];
   cache_path("agy-usage.json", dir, path);
   struct stat st;
-  char *buf = slurp(path);
-  if (buf && stat(path, &st) == 0) {
+  char *buf = slurp(path, &st);
+  if (buf) {
     bool stale = (time(NULL) - st.st_mtime) >= AGY_USAGE_TTL;
     agy_parse_quota(pu, buf, (double)st.st_mtime, stale);
   }
@@ -1800,8 +1807,7 @@ int ai_usage_refresh_quotas(
       if (should_try) {
         strbuf_t body;
         sb_init(&body, 4096);
-        if (claude_api_fetch(token, &body, cancel)) {
-          cache_write(cl_dir, cl_path, &body);
+        if (claude_api_fetch(token, &body, cancel) && cache_write(cl_dir, cl_path, &body)) {
           updated |= AI_PROVIDER_CLAUDE;
           if (on_update) on_update(user);
         }
@@ -1814,8 +1820,7 @@ int ai_usage_refresh_quotas(
   if (agy_started) {
     strbuf_t body;
     sb_init(&body, 4096);
-    if (agy_wait(&agy_proc, &body, cancel)) {
-      cache_write(agy_dir, agy_path, &body);
+    if (agy_wait(&agy_proc, &body, cancel) && cache_write(agy_dir, agy_path, &body)) {
       updated |= AI_PROVIDER_ANTIGRAVITY;
       if (on_update) on_update(user);
     }

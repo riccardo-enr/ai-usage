@@ -1,6 +1,7 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "ai_usage/core.h"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -9,6 +10,19 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Replaces the C library's fclose: when armed, swaps a cache file right after it was read and closed. */
+static const char *swap_from, *swap_to;
+int fclose(FILE *f) {
+  int (*real)(FILE *);
+  *(void **)&real = dlsym(RTLD_NEXT, "fclose");
+  int rc = real(f);
+  if (swap_from) {
+    if (rename(swap_from, swap_to) != 0) rc = EOF;
+    swap_from = NULL;
+  }
+  return rc;
+}
 
 static double monotonic_seconds(void) {
   struct timespec ts;
@@ -222,6 +236,18 @@ int main(void) {
   CHECK(rep.providers[2].n_quotas == 4 && rep.providers[2].quotas[0].is_stale);
   ai_usage_report_free(&rep);
   if (orig_path) CHECK(setenv("PATH", orig_path, 1) == 0);
+
+  /* A cache replaced while it is read: the old quota must keep its old age. */
+  char fresh_path[600];
+  snprintf(fresh_path, sizeof(fresh_path), "%s/fresh.json", root);
+  CHECK(write_text(fresh_path, "{}") == 0);
+  snprintf(pbuf, sizeof(pbuf), "%s/ai-usage/agy-usage.json", cache);
+  swap_to = pbuf;
+  swap_from = fresh_path;
+  ai_usage_collect_ex(&rep, 0, AI_PROVIDER_ANTIGRAVITY, AI_COLLECT_CACHE_ONLY, now_override, adir, xdir, gdir);
+  CHECK(!swap_from && access(fresh_path, F_OK) != 0);
+  CHECK(rep.providers[0].n_quotas == 4 && rep.providers[0].quotas[0].is_stale);
+  ai_usage_report_free(&rep);
 
   /* Claude SQLite log cache correctness, cutoff filtering, invalidation, and warm speed (< 50ms on ~8MB). */
   char bigdir[256];

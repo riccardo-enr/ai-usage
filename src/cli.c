@@ -287,6 +287,10 @@ int main(int argc, char **argv) {
       if (strcmp(p, "claude") == 0) mask |= AI_PROVIDER_CLAUDE;
       else if (strcmp(p, "codex") == 0) mask |= AI_PROVIDER_CODEX;
       else if (strcmp(p, "antigravity") == 0) mask |= AI_PROVIDER_ANTIGRAVITY;
+      else {
+        fprintf(stderr, "Invalid value for --provider: %s\n", p);
+        return 1;
+      }
     } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
       printf("Usage: ai-usage [--days N] [--all] [--provider claude|codex|antigravity] [--config PATH] "
              "[--models] [--daily] [--sessions] [--json] [--refresh-quotas]\n");

@@ -395,6 +395,42 @@ int main(int argc, char **argv) {
   require(system(command) == 0, "--refresh-quotas must fetch fresh caches");
   expect_agy_runs(3);
 
+  /* A cache that cannot be written is a failed refresh. */
+  snprintf(
+      command,
+      sizeof(command),
+      "HOME='%s' XDG_CACHE_HOME='%s/no/dir' PATH='%s':\"$PATH\" '%s' --provider antigravity --refresh-quotas 2>/dev/null",
+      fixture,
+      fixture,
+      bindir,
+      argv[2]
+  );
+  int write_status = system(command);
+  require(WIFEXITED(write_status) && WEXITSTATUS(write_status) == 1, "unwritable cache must exit 1");
+
+  /* agy closes its output but does not exit: quitting must not wait for it. */
+  char pid_path[512];
+  snprintf(pid_path, sizeof(pid_path), "%s/agy.pid", fixture);
+  unlink(pid_path);
+  snprintf(path, sizeof(path), "%s/agy", bindir);
+  file = fopen(path, "w");
+  require(file != NULL, "replace stub agy");
+  fprintf(
+      file,
+      "#!/bin/sh\ncat '%s/ai-usage/agy-usage.json'\nexec >&-\necho $$ > '%s'\nexec sleep 10\n",
+      fixture,
+      pid_path
+  );
+  require(fclose(file) == 0, "close stub agy");
+  age_cache("agy-usage.json", 3600);
+  launch_sized(argv[1], NULL, 30, 90, bindir);
+  double pid_deadline = monotonic_seconds() + 5.0;
+  while (access(pid_path, F_OK) != 0 && monotonic_seconds() < pid_deadline) drain(20);
+  require(access(pid_path, F_OK) == 0, "lingering agy started");
+  drain(200);
+  drain(200);
+  finish_within(0, 0.5);
+
   printf("TUI pseudo-terminal tests passed (cached startup: %.1fms, quit during agy: %.1fms).\n", startup_ms, quit_ms);
   return 0;
 }

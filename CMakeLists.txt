@@ -32,7 +32,7 @@ target_link_libraries(ai-usage-gtk PRIVATE ai_usage_core PkgConfig::GTK4 PkgConf
 
 enable_testing()
 add_executable(test-ai-usage tests/test_core.c)
-target_link_libraries(test-ai-usage PRIVATE ai_usage_core)
+target_link_libraries(test-ai-usage PRIVATE ai_usage_core ${CMAKE_DL_LIBS})
 add_test(NAME core_unit_tests COMMAND test-ai-usage)
 
 add_executable(test-ai-usage-config tests/test_config.c)
@@ -50,10 +50,11 @@ add_test(NAME tui_help COMMAND ai-usage-tui --help)
 set_tests_properties(tui_help PROPERTIES PASS_REGULAR_EXPRESSION "Keys: 1-4/Tab")
 add_test(NAME tui_invalid_days COMMAND ai-usage-tui --days -1)
 add_test(NAME tui_invalid_provider COMMAND ai-usage-tui --provider unknown)
+add_test(NAME cli_invalid_provider COMMAND ai-usage --provider unknown)
 add_test(NAME tui_missing_refresh COMMAND ai-usage-tui --refresh)
 add_test(NAME tui_redirected_output COMMAND ai-usage-tui)
 set_tests_properties(tui_invalid_days tui_invalid_provider tui_missing_refresh
-    tui_redirected_output PROPERTIES WILL_FAIL TRUE)
+    tui_redirected_output cli_invalid_provider PROPERTIES WILL_FAIL TRUE)
 
 install(TARGETS ai-usage ai-usage-gtk ai-usage-tui RUNTIME DESTINATION bin)
 install(FILES assets/com.riccardo.AiUsage.svg DESTINATION share/icons/hicolor/scalable/apps)
